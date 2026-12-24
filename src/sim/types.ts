@@ -365,6 +365,15 @@ export interface Crate {
   contents: Item[];
 }
 
+/** The moving line Trios squads drop from. */
+export interface LaunchRail {
+  a: Vec3;
+  b: Vec3;
+  /** Metres per second along the line. */
+  speed: number;
+  startTime: number;
+}
+
 export interface FlightLog {
   id: number;
   actor: number;

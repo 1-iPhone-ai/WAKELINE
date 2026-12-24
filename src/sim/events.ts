@@ -44,6 +44,7 @@ export type GameEvent =
   | { t: 'ack'; actor: number; squad: number; text: string }
   | { t: 'door'; id: number; open: boolean; broken: boolean; pos: Vec3 }
   | { t: 'pickup'; actor: number; item: Item; pos: Vec3 }
+  | { t: 'crate'; id: number; pos: Vec3 }
   | { t: 'logTaken'; actor: number; target: number }
   | { t: 'station'; actor: number; station: number; phase: 'start' | 'cancel' | 'done'; pos: Vec3 }
   | { t: 'returned'; actor: number; by: number; pos: Vec3 }

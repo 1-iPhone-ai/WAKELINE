@@ -20,10 +20,7 @@ import { updateDowned } from './squad/downed';
 import { updateInteraction } from './squad/interact';
 import { handlePing, handleSay, updatePings } from './squad/ping';
 import { resolveTick } from './squad/resolve';
-import type {
-  Actor, Cloud, Crate, DamageRequest, Device, DoorState, FlightLog, GroundItem, PingMark, Projectile,
-  Throwable, Wake, Zone,
-} from './types';
+import type { Actor, Cloud, Crate, DamageRequest, Device, DoorState, FlightLog, GroundItem, LaunchRail, PingMark, Projectile, Throwable, Wake, Zone } from './types';
 import { updateWakes } from './wake';
 import { updateZone } from './zone';
 
@@ -72,6 +69,7 @@ export class Sim {
   logs: FlightLog[] = [];
   doors: DoorState[] = [];
   zone: Zone | null = null;
+  rail: LaunchRail | null = null;
   damageQueue: DamageRequest[] = [];
   /** Events of the last step. */
   events: GameEvent[] = [];

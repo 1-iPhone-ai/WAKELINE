@@ -6,8 +6,8 @@ import { PerspectiveCamera, Vector3 } from 'three';
 import type { ViewState } from '../app/contracts';
 import { DT } from '../config/game';
 import type { Settings } from '../config/settings';
-import { WEAPONS } from '../config/weapons';
 import { wrapAngle } from '../core/math';
+import { zoomFor } from '../sim/items/inventory';
 import type { Sim } from '../sim/sim';
 import type { Actor } from '../sim/types';
 import type { MapInfo } from './map-mesh';
@@ -143,7 +143,7 @@ export class CameraRig {
     this.camera.rotation.set(pitch, yaw, calm ? 0 : this.roll + Math.sin(time * 53) * shake * 0.03, 'YXZ');
 
     const weapon = a.weapons[a.active];
-    const zoom = weapon && !a.holstered ? 1 + (WEAPONS[weapon.id].adsZoom - 1) * a.ads : 1;
+    const zoom = weapon && !a.holstered ? 1 + (zoomFor(weapon) - 1) * a.ads : 1;
     this.setFov((verticalFov(settings.video.fov) + (calm ? 0 : this.kick * (1 - a.ads))) * zoom);
     this.camera.updateMatrixWorld();
   }

@@ -2,11 +2,11 @@
 import { createAudio } from '../audio/audio';
 import { DT, MAX_CATCHUP_STEPS } from '../config/game';
 import { createSettingsStore } from '../config/settings';
-import { WEAPONS } from '../config/weapons';
 import { clamp, wrapAngle } from '../core/math';
 import { createInput } from '../input/input';
 import { createRenderer } from '../render/renderer';
 import { activeWeapon } from '../sim/combat/weapons';
+import { zoomFor } from '../sim/items/inventory';
 import type { GameEvent } from '../sim/events';
 import type { Actor } from '../sim/types';
 import { createUI } from '../ui/ui';
@@ -154,7 +154,7 @@ export function startApp(canvas: HTMLCanvasElement, uiRoot: HTMLElement): void {
     const s = session;
     const look = input.pendingLook();
     const weapon = me ? activeWeapon(me) : null;
-    const zoom = me && weapon ? 1 + (WEAPONS[weapon.id].adsZoom - 1) * me.ads : 1;
+    const zoom = me && weapon ? 1 + (zoomFor(weapon) - 1) * me.ads : 1;
     return {
       gameplay,
       ads: me?.ads ?? 0,

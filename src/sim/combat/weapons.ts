@@ -16,6 +16,7 @@ import type { Vec3 } from '../../core/math';
 import { addS, approach, clamp, clone, cross, DEG, distance, dot, flatForward, flatRight, forwardFromAngles, hlength, normalize, sub, vec } from '../../core/math';
 import { Flag } from '../../world/brush';
 import { eyePos, magazineSize } from '../actor';
+import { adsTimeFor } from '../items/inventory';
 import { Btn, held, pressed } from '../commands';
 import type { Command, CommandAction } from '../commands';
 import type { Sim } from '../sim';
@@ -415,7 +416,7 @@ export function updateCombat(sim: Sim, a: Actor, c: Command): void {
   const wantAds =
     held(c, Btn.Ads) && !a.adsLatch && !a.holstered && !a.move.mantle && !channeling(a) && !a.heal && !a.melee &&
     !a.throwState && !a.ability.preview && w !== null;
-  const adsTime = w ? WEAPONS[w.id].adsTime : 0.2;
+  const adsTime = w ? adsTimeFor(w) : 0.2;
   a.ads = approach(a.ads, wantAds ? 1 : 0, DT / adsTime);
   if (!w) return;
 

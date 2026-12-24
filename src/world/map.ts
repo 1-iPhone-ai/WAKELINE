@@ -80,6 +80,8 @@ export interface MapDef {
   areas: Area[];
   markers: Marker[];
   lootSpots: LootSpot[];
+  /** Containers that can be opened in Trios. */
+  crateSpots: LootSpot[];
   stations: Station[];
   navLinks: NavLink[];
   /** Sky and fog tint. */
@@ -92,7 +94,7 @@ export class MapBuilder {
   constructor(id: string, name: string, bounds: { min: Vec3; max: Vec3 }, killY = -12) {
     this.map = {
       id, name, bounds, killY, brushes: [], decor: [], cables: [], doors: [], spawns: {}, areas: [],
-      markers: [], lootSpots: [], stations: [], navLinks: [],
+      markers: [], lootSpots: [], crateSpots: [], stations: [], navLinks: [],
       sky: { top: '#7aa7c7', horizon: '#efe6d6', fogNear: 90, fogFar: 420 },
     };
   }
@@ -200,6 +202,10 @@ export class MapBuilder {
 
   loot(x: number, y: number, z: number, district: string): void {
     this.map.lootSpots.push({ pos: vec(x, y, z), district });
+  }
+
+  crate(x: number, y: number, z: number, district: string): void {
+    this.map.crateSpots.push({ pos: vec(x, y, z), district });
   }
 
   station(x: number, y: number, z: number): void {

@@ -9,6 +9,7 @@ import type { WeaponId } from '../../config/weapons';
 import { DEG, clamp } from '../../core/math';
 import { abilityPreview } from '../../sim/abilities/preview';
 import { activeWeapon, currentSpread } from '../../sim/combat/weapons';
+import { zoomFor } from '../../sim/items/inventory';
 import { currentTarget } from '../../sim/squad/interact';
 import { wakeReady } from '../../sim/wake';
 import type { InteractCandidate } from '../../sim/types';
@@ -195,7 +196,7 @@ export class Reticle {
       let spread = currentSpread(me, def, w);
       if (def.pellets > 1) spread += def.pelletSpread * (me.ads > 0.5 ? 0.8 : 1);
       // The camera's vertical field of view follows the 16:9 horizontal setting and sight zoom.
-      const vHalf = Math.atan(Math.tan((f.settings.video.fov * DEG) / 2) * (9 / 16)) * (1 + (def.adsZoom - 1) * me.ads);
+      const vHalf = Math.atan(Math.tan((f.settings.video.fov * DEG) / 2) * (9 / 16)) * (1 + (zoomFor(w) - 1) * me.ads);
       gap = (Math.tan(spread * DEG) / Math.tan(vHalf)) * (f.height / 2);
     }
     setStyle(this.xh, '--gap', `${Math.round(clamp(gap, 3, 220) * 2) / 2}px`);
