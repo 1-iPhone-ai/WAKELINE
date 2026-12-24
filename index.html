@@ -9,6 +9,50 @@
       #game-canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
       #ui-root { position: fixed; inset: 0; }
     </style>
+    <script>
+      // If the game's script or stylesheet cannot be loaded, the page would stay blank or broken:
+      // say so and offer a retry. main.ts covers errors while the game starts.
+      (() => {
+        let box = null;
+        const show = () => {
+          box = document.createElement('div');
+          box.id = 'load-failed';
+          box.setAttribute('role', 'alert');
+          box.style.cssText = 'position:fixed;inset:0;z-index:100;display:grid;place-content:center;gap:16px;text-align:center;padding:24px;background:#0d1117;color:#f2ece0;font:16px system-ui';
+          const text = document.createElement('p');
+          text.textContent = `${document.title} could not be loaded.`;
+          const retry = document.createElement('button');
+          retry.textContent = 'Retry';
+          retry.style.cssText = 'font:inherit;padding:10px 24px;justify-self:center';
+          retry.onclick = () => location.reload();
+          box.append(text, retry);
+          document.body.append(box);
+          // A game still running underneath must not take the focus or a click.
+          const app = document.getElementById('app');
+          if (app) app.inert = true;
+          retry.focus();
+          // No game may be there to read a controller: A / Cross retries too.
+          let held = true;
+          setInterval(() => {
+            const down = Array.from(navigator.getGamepads?.() ?? []).some((p) => p?.buttons[0]?.pressed);
+            if (down && !held) location.reload();
+            held = down;
+          }, 100);
+        };
+        addEventListener('error', (e) => {
+          const el = e.target;
+          if (box || !(el && (el.tagName === 'SCRIPT' || el.rel === 'stylesheet'))) return;
+          if (document.body) show();
+          else addEventListener('DOMContentLoaded', () => box || show());
+        }, true);
+        // Without its stylesheet the game may still run underneath: its keys must not act.
+        addEventListener('keydown', (e) => {
+          if (!box) return;
+          e.stopImmediatePropagation();
+          if (e.code === 'Enter' || e.code === 'Space') location.reload();
+        }, true);
+      })();
+    </script>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%230f2238'/%3E%3Cpath d='M3 22 L13 8 L17 14 L22 8 L29 22' stroke='%2346e0d0' stroke-width='3' fill='none'/%3E%3C/svg%3E" />
   </head>
   <body>

@@ -2,7 +2,7 @@
 import type { WebGLRenderer } from 'three';
 import type { ActionId, DeviceKind, Settings, SettingsStore } from '../config/settings';
 import type { Vec3 } from '../core/math';
-import type { Command } from '../sim/commands';
+import type { Command, CommandAction } from '../sim/commands';
 import type { GameEvent } from '../sim/events';
 import type { ModeHud } from '../sim/mode';
 import type { Sim } from '../sim/sim';
@@ -87,6 +87,8 @@ export interface InputContext {
   aimSlow: number;
   /** A gadget or throwable preview is active: ADS means cancel. */
   previewing: boolean;
+  /** On a cable or mid-mantle: a crouch press lets go, and must not latch toggle crouch. */
+  traversing?: boolean;
   /** Which wheel items are usable right now. */
   radialEnabled(kind: RadialState['kind'], id: string): boolean;
 }
@@ -99,6 +101,8 @@ export interface InputSystem {
   pendingLook(): { yaw: number; pitch: number };
   takeUiIntents(): UiIntent[];
   radial(): RadialState | null;
+  /** Left stick while a menu is open (-1..1, right and down positive), for a map cursor. */
+  menuStick(): { x: number; y: number };
   /** Require every held button and trigger to be released before it acts again. */
   latch(): void;
   /** Forget toggles and pending input (mode change, restart). */
@@ -151,9 +155,14 @@ export interface AppApi {
   settingsChanged(): void;
   availableModes(): ModeId[];
   spectate(delta: number): void;
+  /** Send an action with the next simulation step, also while an overlay is open. */
+  act(action: CommandAction): void;
+  /** Your squad is wiped: simulate the rest of the match as fast as the page stays responsive. */
+  skipToResults(): void;
+  cancelSkip(): void;
 }
 
-export type Screen = 'title' | 'pause' | 'settings' | 'results' | 'error' | 'none' | 'map' | 'inventory' | 'eliminated';
+export type Screen = 'title' | 'loading' | 'pause' | 'settings' | 'results' | 'error' | 'none' | 'map' | 'inventory' | 'eliminated';
 
 export interface UiDeps {
   app: AppApi;
@@ -172,6 +181,8 @@ export interface UiFrame {
   debug: BotDebug | null;
   /** Mode text from Session.hud(); may contain '{action}' placeholders for control glyphs. */
   hud: ModeHud | null;
+  /** The rest of the match is being fast-forwarded. */
+  skipping?: boolean;
 }
 
 /** Implemented by `createUI(root, deps)` in src/ui/ui.ts. */

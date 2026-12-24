@@ -3,13 +3,14 @@
  * Faces buried inside other opaque brushes are skipped; walls get a soft occlusion gradient,
  * climbable ledges a bright lip and glass a steel frame.
  */
-import { Color, Mesh } from 'three';
-import type { Material as ThreeMaterial } from 'three';
+import { Color, Matrix4, Mesh } from 'three';
+import type { BufferGeometry, Material as ThreeMaterial } from 'three';
 import type { Vec3 } from '../core/math';
 import { vec } from '../core/math';
 import { brushFaces, Flag } from '../world/brush';
 import type { Brush, Face, Material } from '../world/brush';
 import type { MapDef } from '../world/map';
+import { batchParts } from './batching';
 import { GeoBuilder, lin } from './geometry';
 import type { MaterialLibrary } from './materials';
 import { TILE } from './materials';
@@ -86,12 +87,25 @@ export class MeshBuckets {
     return b.g;
   }
 
+  /** One mesh per material; on large maps one batch per material, culled chunk by chunk. */
   finalize(lib: MaterialLibrary): Mesh[] {
-    const meshes: Mesh[] = [];
+    const byMaterial = new Map<BucketMaterial, BufferGeometry[]>();
     for (const { mat, g } of this.builders.values()) {
       if (!g.vertexCount) continue;
-      const material: ThreeMaterial = mat === 'trim' ? lib.trim : lib.get(mat);
-      const mesh = new Mesh(g.build({ uv: mat !== 'trim', glow: mat === 'trim' }), material);
+      let list = byMaterial.get(mat);
+      if (!list) byMaterial.set(mat, (list = []));
+      list.push(g.build({ uv: mat !== 'trim', glow: mat === 'trim' }));
+    }
+    this.builders.clear();
+    const meshes: Mesh[] = [];
+    for (const [mat, geometries] of byMaterial) {
+      const material: ThreeMaterial = mat === 'trim' ? (this.chunk > 0 ? lib.farTrim : lib.trim) : lib.get(mat);
+      let mesh: Mesh;
+      if (this.chunk > 0) {
+        const identity = new Matrix4();
+        mesh = batchParts(geometries.map((geometry) => ({ geometry, matrix: identity })), material).mesh;
+        for (const geometry of geometries) geometry.dispose();
+      } else mesh = new Mesh(geometries[0], material);
       const see = mat === 'glass' || mat === 'water';
       mesh.receiveShadow = !see;
       mesh.castShadow = !see;
@@ -100,7 +114,6 @@ export class MeshBuckets {
       if (see) mesh.renderOrder = 1;
       meshes.push(mesh);
     }
-    this.builders.clear();
     return meshes;
   }
 }

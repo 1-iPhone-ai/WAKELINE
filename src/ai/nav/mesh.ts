@@ -284,9 +284,9 @@ export class NavMesh implements NavGraph {
     const d = this.d;
     if (this.coarse && Math.hypot((d.px[g] as number) - (d.px[s] as number), (d.pz[g] as number) - (d.pz[s] as number)) > 48) {
       const allowed = coarseCorridor(this.coarse, s, g);
-      if (allowed) edges = this.search(s, g, avoid, walkOnly, allowed);
+      if (allowed) edges = this.search(s, g, avoid, walkOnly, allowed, opts?.maxNodes);
     }
-    edges ??= this.search(s, g, avoid, walkOnly, null);
+    edges ??= this.search(s, g, avoid, walkOnly, null, opts?.maxNodes);
     if (!edges) return null;
     return this.waypoints(from, to, s, g, edges, avoid);
   }
@@ -350,7 +350,9 @@ export class NavMesh implements NavGraph {
   }
 
   /** Edge indices from s to g, or null. */
-  private search(s: number, g: number, avoid: Avoid | undefined, walkOnly: boolean, allowed: Uint8Array | null): number[] | null {
+  private search(
+    s: number, g: number, avoid: Avoid | undefined, walkOnly: boolean, allowed: Uint8Array | null, limit = MAX_EXPANSIONS,
+  ): number[] | null {
     const d = this.d;
     const stamp = ++this.stamp;
     const weight = d.cell >= 0.9 ? 1.2 : 1.05;
@@ -375,7 +377,7 @@ export class NavMesh implements NavGraph {
         for (let v = g; v !== s; v = this.parent[v] as number) path.push(this.parentEdge[v] as number);
         return path.reverse();
       }
-      if (++expanded > MAX_EXPANSIONS) break;
+      if (++expanded > limit) break;
       const gu = this.g[u] as number;
       for (let e = d.eStart[u] as number; e < (d.eStart[u + 1] as number); e++) {
         const v = d.eTo[e] as number;

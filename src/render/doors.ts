@@ -1,20 +1,28 @@
-/** Sliding double doors that follow the authoritative open and broken state. */
-import { Group, Mesh, MeshBasicMaterial } from 'three';
-import type { BufferGeometry } from 'three';
+/** Sliding double doors that follow the authoritative open and broken state, drawn in two batches. */
+import { Color, Group, Matrix4, MeshBasicMaterial, Quaternion, Vector3 } from 'three';
+import type { BatchedMesh, BufferGeometry } from 'three';
 import type { Sim } from '../sim/sim';
-import type { MapDef } from '../world/map';
+import type { DoorDef, MapDef } from '../world/map';
+import { batchParts } from './batching';
+import type { BatchPart } from './batching';
 import { GeoBuilder, lin } from './geometry';
 import type { MaterialLibrary } from './materials';
 
-interface DoorMesh {
+interface DoorParts {
   id: number;
-  left: Mesh;
-  right: Mesh;
-  remains: Mesh;
-  lamps: MeshBasicMaterial;
+  base: Matrix4;
+  /** Instance ids in the trim batch, and in the lamp batch. */
+  left: number;
+  right: number;
+  remains: number;
+  lamp: number;
   half: number;
   open: number;
+  /** Last drawn state: 0 shut, 1 open, 2 broken. */
+  state: number;
 }
+
+const LAMP = ['#ffb648', '#4be8cf', '#ff6a4a'];
 
 export interface DoorView {
   group: Group;
@@ -68,68 +76,92 @@ function frameAndRemains(width: number, height: number): [BufferGeometry, Buffer
 export function createDoors(map: MapDef, lib: MaterialLibrary): DoorView {
   const group = new Group();
   const geometries: BufferGeometry[] = [];
-  const materials: MeshBasicMaterial[] = [];
-  const doors: DoorMesh[] = [];
-  for (const def of map.doors) {
-    const root = new Group();
-    root.position.set(def.center.x, def.center.y, def.center.z);
-    root.rotation.y = def.axis === 'x' ? 0 : -Math.PI / 2;
-    const [frameGeo, remainsGeo] = frameAndRemains(def.width, def.height);
-    const leftGeo = panel(def.width, def.height, -1);
-    const rightGeo = panel(def.width, def.height, 1);
-    geometries.push(frameGeo, remainsGeo, leftGeo, rightGeo);
-    const frame = new Mesh(frameGeo, lib.trim);
-    const left = new Mesh(leftGeo, lib.trim);
-    const right = new Mesh(rightGeo, lib.trim);
-    const remains = new Mesh(remainsGeo, lib.trim);
-    for (const m of [frame, left, right, remains]) {
-      m.castShadow = true;
-      m.receiveShadow = true;
+  const bySize = new Map<string, { frame: BufferGeometry; remains: BufferGeometry; left: BufferGeometry; right: BufferGeometry; lamp: BufferGeometry }>();
+  const shapes = (def: DoorDef) => {
+    const key = `${def.width}x${def.height}`;
+    let s = bySize.get(key);
+    if (!s) {
+      const [frame, remains] = frameAndRemains(def.width, def.height);
+      const lamps = new GeoBuilder();
+      // State lamps over both faces, just proud of a 0.4 m wall so they are not buried in it.
+      for (const z of [-0.206, 0.206]) lamps.box(0, def.height + 0.06, z, 0.34, 0.045, 0.012, lin('#ffffff'));
+      s = { frame, remains, left: panel(def.width, def.height, -1), right: panel(def.width, def.height, 1), lamp: lamps.build() };
+      bySize.set(key, s);
+      geometries.push(s.frame, s.remains, s.left, s.right, s.lamp);
     }
-    remains.visible = false;
-    const lamps = new MeshBasicMaterial({ color: '#ffb648' });
-    materials.push(lamps);
-    const lampBuilder = new GeoBuilder();
-    lampBuilder.box(0, def.height + 0.06, 0.145, 0.34, 0.045, 0.012, lin('#ffffff'));
-    lampBuilder.box(0, def.height + 0.06, -0.145, 0.34, 0.045, 0.012, lin('#ffffff'));
-    const lampGeo = lampBuilder.build();
-    geometries.push(lampGeo);
-    root.add(frame, left, right, remains, new Mesh(lampGeo, lamps));
-    group.add(root);
-    doors.push({ id: def.id, left, right, remains, lamps, half: def.width / 2, open: 0 });
+    return s;
+  };
+
+  const trim: BatchPart[] = [];
+  const lamps: BatchPart[] = [];
+  const doors: DoorParts[] = [];
+  const up = new Vector3(0, 1, 0);
+  const one = new Vector3(1, 1, 1);
+  for (const def of map.doors) {
+    const s = shapes(def);
+    const rotation = new Quaternion().setFromAxisAngle(up, def.axis === 'x' ? 0 : -Math.PI / 2);
+    const base = new Matrix4().compose(new Vector3(def.center.x, def.center.y, def.center.z), rotation, one);
+    const at = trim.length;
+    for (const geometry of [s.frame, s.left, s.right, s.remains]) trim.push({ geometry, matrix: base });
+    lamps.push({ geometry: s.lamp, matrix: base });
+    doors.push({ id: def.id, base, left: at + 1, right: at + 2, remains: at + 3, lamp: lamps.length - 1, half: def.width / 2, open: 0, state: -1 });
   }
 
-  const apply = (d: DoorMesh) => {
+  const glow = new MeshBasicMaterial({ color: '#ffffff' });
+  let parts: BatchedMesh | null = null;
+  let lights: BatchedMesh | null = null;
+  if (doors.length) {
+    parts = batchParts(trim, lib.trim).mesh;
+    parts.castShadow = true;
+    parts.receiveShadow = true;
+    lights = batchParts(lamps, glow).mesh;
+    group.add(parts, lights);
+  }
+
+  const m = new Matrix4();
+  const shift = new Matrix4();
+  const color = new Color();
+  const apply = (d: DoorParts) => {
     const slide = d.open * d.half * 0.95;
-    d.left.position.x = -slide;
-    d.right.position.x = slide;
+    parts!.setMatrixAt(d.left, m.multiplyMatrices(d.base, shift.makeTranslation(-slide, 0, 0)));
+    parts!.setMatrixAt(d.right, m.multiplyMatrices(d.base, shift.makeTranslation(slide, 0, 0)));
   };
+  const show = (d: DoorParts, state: number) => {
+    d.state = state;
+    parts!.setVisibleAt(d.left, state !== 2);
+    parts!.setVisibleAt(d.right, state !== 2);
+    parts!.setVisibleAt(d.remains, state === 2);
+    lights!.setColorAt(d.lamp, color.set(LAMP[state]!));
+  };
+  for (const d of doors) show(d, 0);
 
   return {
     group,
     update(sim, dt) {
       for (const d of doors) {
-        const state = sim.doors[d.id];
-        if (!state) continue;
-        const target = state.open ? 1 : 0;
+        const door = sim.doors[d.id];
+        if (!door) continue;
+        const target = door.open ? 1 : 0;
         if (d.open !== target) {
           d.open = target > d.open ? Math.min(target, d.open + dt * 4.5) : Math.max(target, d.open - dt * 4.5);
           apply(d);
         }
-        d.left.visible = d.right.visible = !state.broken;
-        d.remains.visible = state.broken;
-        d.lamps.color.set(state.broken ? '#ff6a4a' : state.open ? '#4be8cf' : '#ffb648');
+        const state = door.broken ? 2 : door.open ? 1 : 0;
+        if (state !== d.state) show(d, state);
       }
     },
     reset() {
       for (const d of doors) {
         d.open = 0;
         apply(d);
+        show(d, 0);
       }
     },
     dispose() {
       for (const g of geometries) g.dispose();
-      for (const m of materials) m.dispose();
+      parts?.dispose();
+      lights?.dispose();
+      glow.dispose();
     },
   };
 }

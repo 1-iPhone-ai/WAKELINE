@@ -1,6 +1,8 @@
 /** Hit volumes, synchronized with stance. Renderers pose characters to match these. */
 import type { Vec3 } from '../../core/math';
-import { flatForward, vec } from '../../core/math';
+import { addS, flatForward, vec } from '../../core/math';
+import { Flag } from '../../world/brush';
+import type { CollisionWorld } from '../../world/collision';
 import { bodyHeight } from '../actor';
 import type { Actor } from '../types';
 
@@ -47,7 +49,9 @@ function rayVerticalCapsule(o: Vec3, d: Vec3, x: number, z: number, y0: number, 
     const b = ox * d.x + oz * d.z;
     const c = ox * ox + oz * oz - r * r;
     const disc = b * b - a * c;
-    if (disc >= 0) {
+    // With the far crossing behind the origin the ray is heading away, and both roots are negative.
+    // Only an origin inside the cylinder may be clamped to t = 0.
+    if (disc >= 0 && Math.sqrt(disc) >= b) {
       const t = Math.max(0, (-b - Math.sqrt(disc)) / a);
       const y = o.y + d.y * t;
       if (y >= y0 && y <= y1) best = Math.min(best, t);
@@ -61,14 +65,21 @@ export interface ActorRayHit {
   part: 'head' | 'body';
 }
 
-/** First intersection of a unit ray with an actor within maxDist. */
-export function rayActor(o: Vec3, d: Vec3, maxDist: number, a: Actor): ActorRayHit | null {
+/**
+ * First intersection of a unit ray with an actor within maxDist. Shots pass the world as well,
+ * because a downed player's head reaches past their collision radius and can poke through cover.
+ */
+export function rayActor(o: Vec3, d: Vec3, maxDist: number, a: Actor, world?: CollisionWorld): ActorRayHit | null {
   const dx = a.pos.x - o.x;
   const dz = a.pos.z - o.z;
   const along = dx * d.x + (a.pos.y + 0.9 - o.y) * d.y + dz * d.z;
   if (along < -2 || along > maxDist + 2) return null;
   const v = hitVolumes(a);
-  const th = raySphere(o, d, v.head.x, v.head.y, v.head.z, v.head.r);
+  let th = raySphere(o, d, v.head.x, v.head.y, v.head.z, v.head.r);
+  if (world && a.life === 'downed' && th <= maxDist) {
+    // The head counts only where nothing solid separates the struck point from the body.
+    if (!world.lineClear(vec(a.pos.x, v.head.y, a.pos.z), addS(o, d, th), Flag.Shot)) th = Infinity;
+  }
   const tb = rayVerticalCapsule(o, d, v.body.x, v.body.z, v.body.y0, v.body.y1, v.body.r);
   if (th <= maxDist && th <= tb + 0.18) return { t: th, part: 'head' };
   if (tb <= maxDist) return { t: tb, part: 'body' };

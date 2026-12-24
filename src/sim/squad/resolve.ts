@@ -48,10 +48,21 @@ export function evaluateSquads(sim: Sim): void {
   }
   for (const squad of newlyOut) {
     sim.outSquads.add(squad);
+    sim.squadOutAt.set(squad, sim.tick);
     for (const a of sim.actors) {
       if (a.squad === squad && a.life === 'downed') eliminate(sim, a, a.down?.downedBy ?? null, 'bleed');
     }
     sim.emit({ t: 'squadOut', squad });
     sim.rules.onSquadOut?.(sim, squad);
   }
+}
+
+/** A squad's place: 1 while it stands, then by the order squads fell. Falling together shares the better place. */
+export function squadPlace(sim: Sim, squad: number): number {
+  const out = [...sim.outSquads];
+  let i = out.indexOf(squad);
+  if (i < 0) return 1;
+  const at = sim.squadOutAt.get(squad);
+  while (at !== undefined && sim.squadOutAt.get(out[i + 1]!) === at) i++;
+  return new Set(sim.actors.map((a) => a.squad)).size - i;
 }

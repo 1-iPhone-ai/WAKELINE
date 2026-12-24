@@ -16,6 +16,7 @@ import type { NavStats } from './nav';
 import { PROFILES } from './profile';
 import type { Difficulty } from './profile';
 import { Squad } from './squad';
+import { DropPlanner } from './trios/drop';
 
 export type { Difficulty } from './profile';
 
@@ -41,6 +42,7 @@ export function createBotDirector(opts: { difficulty: Difficulty; seed: number }
   const teams = new Map<number, Team>();
   const order: Team[] = [];
   const idle = new Map<number, Command>();
+  const drops = new DropPlanner();
   let current: Sim | null = null;
   let heard = -1;
   let budget = 0;
@@ -65,6 +67,7 @@ export function createBotDirector(opts: { difficulty: Difficulty; seed: number }
     teams.clear();
     order.length = 0;
     idle.clear();
+    drops.reset();
   }
 
   function team(a: Actor): Team {
@@ -87,7 +90,7 @@ export function createBotDirector(opts: { difficulty: Difficulty; seed: number }
       t.actors.push(a);
       if (a.human) t.squad.hasHuman = true;
       else if (a.appearance !== 'target' && !bots.has(a.id)) {
-        const bot = new Bot(a.id, profile, stream(a.id), buildNav(sim.map), navStats);
+        const bot = new Bot(a.id, profile, stream(a.id), buildNav(sim.map), navStats, drops);
         bots.set(a.id, bot);
         t.bots.push(bot);
       }
@@ -101,6 +104,7 @@ export function createBotDirector(opts: { difficulty: Difficulty; seed: number }
         const p = sim.pings.find((x) => x.id === e.ping);
         const t = teams.get(e.squad);
         if (p && t) t.squad.hearPing(sim, p, t.bots);
+        if (p && t && p.kind === 'item' && p.target !== null) for (const b of t.bots) b.pointedAt(sim, p.target);
       } else if (e.t === 'sensor' || e.t === 'trip') {
         const t = teams.get(e.squad);
         if (t) alarm(sim, t, e.pos);
@@ -164,6 +168,7 @@ export function createBotDirector(opts: { difficulty: Difficulty; seed: number }
         const { squad } = t;
         squad.deliver(sim, t.bots);
         if ((sim.tick + squad.id * 7) % 30 === 0) squad.assignRescue(sim, t.bots);
+        if ((sim.tick + squad.id * 13) % 30 === 0 && (sim.logs.length || squad.recovery)) squad.assignRecovery(sim, t.bots);
         if ((sim.tick + squad.id * 11) % 60 === 0 || !squad.roles.size) squad.assignRoles(sim, t.bots);
         for (const bot of t.bots) {
           const me = sim.actor(bot.id);

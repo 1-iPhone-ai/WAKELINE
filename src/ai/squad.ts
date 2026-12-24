@@ -9,8 +9,10 @@ import { clone, hdir, hdistance, vec } from '../core/math';
 import type { Rng } from '../core/rng';
 import type { Command } from '../sim/commands';
 import type { Sim } from '../sim/sim';
-import type { Actor, PingMark, PingMarkKind } from '../sim/types';
+import type { Actor, Circle, PingMark, PingMarkKind } from '../sim/types';
+import { buildNav } from './nav';
 import type { Contact, Perception } from './perception';
+import * as T from './tactics';
 
 export type Role = 'mover' | 'cover' | 'flanker';
 
@@ -47,8 +49,18 @@ interface Report {
   error: number;
 }
 
+const squadsIn = (sim: Sim): number => new Set(sim.actors.map((a) => a.squad)).size;
+const standing = (sim: Sim): number => squadsIn(sim) - sim.outSquads.size;
+/** Trios: from this salt-front phase, with this few squads left, bot squads close on the circle. */
+const HUNT = { phase: 3, squads: 2 };
+/**
+ * Trios: while every squad is still in, a squad leader now and then moves to a neighbouring district,
+ * so that the first fights do not all wait for the salt front.
+ */
+const ROAM = { chance: 0.6, every: [60, 110] as const, choices: 3 };
+
 const ORDER_SECONDS: Partial<Record<PingMarkKind, number>> = {
-  route: 12, door: 10, regroup: 12, hold: 18, defend: 18, push: 10, danger: 8,
+  route: 12, door: 10, regroup: 12, hold: 18, defend: 18, push: 10, danger: 8, ammo: 10,
 };
 const JOBS: Role[] = ['mover', 'cover', 'flanker'];
 
@@ -71,12 +83,54 @@ export class Squad {
   lastCalloutAt = -100;
   lastPingAt = -100;
   private objective: Vec3 | null = null;
+  private roam: Sim['map']['areas'][number] | null = null;
+  private moveOnAt = 0;
   private objectiveStep = 0;
   private objectiveUntil = 0;
   private reports: Report[] = [];
   private readonly shared = new Map<number, number>();
+  /** Trios: who is going for which item, so two members do not race for one. */
+  private readonly claims = new Map<string, { by: number; until: number }>();
+  /** Trios: who is fetching which flight log. */
+  recovery: { log: number; bot: number } | null = null;
+  /** Trios: the launch station a member is taking a log to; the leader heads there too. */
+  errand: { pos: Vec3; until: number } | null = null;
 
   constructor(readonly id: number, readonly home: Vec3, private readonly rng: Rng) {}
+
+  claimed(key: string, me: number, now: number): boolean {
+    const c = this.claims.get(key);
+    return !!c && c.by !== me && c.until > now;
+  }
+
+  claim(key: string, me: number, until: number): void {
+    this.claims.set(key, { by: me, until });
+  }
+
+  /** Send whoever can reach it in time for each unheld log of ours, the player's first. */
+  assignRecovery(sim: Sim, members: readonly Member[]): void {
+    const logs = sim.logs.filter((l) => l.squad === this.id && l.holder === null);
+    const human = (id: number): number => Number(!!sim.actor(id)?.human);
+    logs.sort((a, b) => human(b.actor) - human(a.actor) || a.expiresAt - b.expiresAt);
+    const able = members.map((m) => sim.actor(m.id)!).filter((a) => a.life === 'alive' && !a.dive);
+    for (const log of logs) {
+      let best: Actor | null = null;
+      let bestCost = Infinity;
+      for (const a of able) {
+        const held = this.recovery?.bot === a.id && this.recovery.log === log.id;
+        const cost = hdistance(a.pos, log.pos) + Math.abs(a.pos.y - log.pos.y) * 2 + (this.rescue?.rescuer === a.id ? 40 : 0) - (held ? 8 : 0);
+        if (cost < bestCost) {
+          bestCost = cost;
+          best = a;
+        }
+      }
+      if (best && hdistance(best.pos, log.pos) / 5 + 2 < log.expiresAt - sim.time) {
+        this.recovery = { log: log.id, bot: best.id };
+        return;
+      }
+    }
+    this.recovery = null;
+  }
 
   /** A member spotted someone: the rest hear about it after a short delay. */
   share(sim: Sim, from: number, c: Contact, delay: number): void {
@@ -201,7 +255,8 @@ export class Squad {
       }
     }
     if (!author.human) return;
-    const seconds = ORDER_SECONDS[p.kind];
+    // Only Trios has supplies to carry over; elsewhere a request for ammunition is just answered.
+    const seconds = p.kind === 'ammo' && sim.rules.id !== 'trios' ? undefined : ORDER_SECONDS[p.kind];
     const order: Order = {
       ping: p.id, kind: p.kind, pos: clone(p.pos), target: p.target, author: p.author,
       until: sim.time + (seconds ?? 8), rejected: new Set(),
@@ -221,8 +276,56 @@ export class Squad {
     cmd.actions.push({ type: 'say', text, ping: null });
   }
 
+  /**
+   * Trios: a log being taken to a station; else somewhere new in the district the squad is in,
+   * kept inside the coming circle. Squads mostly hold their ground: early on they sometimes move
+   * over to a neighbouring district, and the last ones left close on the middle.
+   */
+  private triosObjective(sim: Sim, at: Vec3): Vec3 {
+    if (this.errand && this.errand.until > sim.time) return this.errand.pos;
+    const z = sim.zone;
+    const circle = z?.active ? (z.shrinkStart === Infinity ? z.current : z.next) : null;
+    const held = this.objective;
+    if (held && hdistance(at, held) > 5 && sim.time < this.objectiveUntil && !T.outside(circle, held, 0)) return held;
+    let area: { center: Vec3; radius: number } | undefined = sim.map.areas[0];
+    for (const a of sim.map.areas) if (hdistance(a.center, at) < hdistance(area!.center, at)) area = a;
+    if (!area) return at;
+    if (sim.time >= this.moveOnAt) {
+      const settled = this.moveOnAt > 0;
+      this.moveOnAt = sim.time + this.rng.range(ROAM.every[0], ROAM.every[1]);
+      const moving = settled && standing(sim) >= squadsIn(sim) && this.rng.chance(ROAM.chance);
+      const near = sim.map.areas.filter((a) => a !== area).sort((a, b) => hdistance(a.center, at) - hdistance(b.center, at));
+      this.roam = moving ? near[this.rng.int(ROAM.choices)] ?? null : null;
+    }
+    if (this.roam) area = this.roam;
+    // Late on, with the count of squads public, a district search finds nobody: close on the middle of the circle.
+    if (circle && z!.phase >= HUNT.phase && standing(sim) <= HUNT.squads) {
+      area = { center: vec(circle.x, at.y, circle.z), radius: Math.max(20, circle.r * 0.5) };
+    }
+    this.objective = this.patrolPoint(sim, at, area, circle);
+    this.objectiveUntil = sim.time + 25;
+    return this.objective;
+  }
+
+  /** A random point of the district that the leader can actually walk, climb or ride to. */
+  private patrolPoint(sim: Sim, at: Vec3, area: { center: Vec3; radius: number }, circle: Circle | null): Vec3 {
+    const nav = buildNav(sim.map);
+    for (let tries = 0; tries < 4; tries++) {
+      const angle = this.rng.range(0, Math.PI * 2);
+      const r = this.rng.range(4, area.radius * 0.6);
+      let p = vec(area.center.x + Math.cos(angle) * r, area.center.y, area.center.z + Math.sin(angle) * r);
+      if (circle) p = T.into(circle, p, Math.min(20, circle.r * 0.4));
+      for (const y of [area.center.y, at.y]) {
+        const q = nav.nearest(vec(p.x, y, p.z));
+        if (q && nav.reachable(at, q)) return q;
+      }
+    }
+    return circle ? vec(circle.x, at.y, circle.z) : at;
+  }
+
   /** With nothing to react to: the closing zone, else the middle, the far side, then landmarks. */
   objectiveFor(sim: Sim, at: Vec3): Vec3 {
+    if (sim.rules.id === 'trios') return this.triosObjective(sim, at);
     const z = sim.zone;
     if (z?.active && z.shrinkStart !== Infinity) return vec(z.next.x, at.y, z.next.z);
     if (this.objective && hdistance(at, this.objective) > 4 && sim.time < this.objectiveUntil) return this.objective;

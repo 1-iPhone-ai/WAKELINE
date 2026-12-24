@@ -57,9 +57,17 @@ export const MOVE = {
   slideEndSpeed: 4.2,
   slideSteerRate: 0.9,
   slideSlopeScale: 1.0,
-  /** A new slide impulse requires sprinting at this speed for slideRegainTime. */
-  slideRegainSpeed: 7.0,
-  slideRegainTime: 0.2,
+  /**
+   * A new slide impulse is earned by sprinting on the ground for slideRegainTime at sprint speed:
+   * at least this fraction of the current sprint speed (weapon or holstered), and no more than
+   * slideRegainSlack over it, so speed left over from the last slide does not count.
+   */
+  slideRegainFraction: 0.95,
+  slideRegainSlack: 0.25,
+  slideRegainTime: 0.8,
+  /** Touching down after this long in the air costs up to landingScrub m/s of speed over a sprint. */
+  landingScrubAirTime: 0.2,
+  landingScrub: 1.2,
 
   vaultMaxHeight: 1.15,
   vaultMaxDepth: 1.2,
@@ -83,6 +91,8 @@ export const MOVE = {
   cableHang: 2.05,
   cableAttachRange: 1.2,
   cableJumpUp: 4.5,
+  /** Boarding this close to an end of a cable always rides toward the other end. */
+  cableEndZone: 1.5,
 
   hardLandingSpeed: 13.5,
   hardLandingRecovery: 0.45,
@@ -112,6 +122,8 @@ export const WAKE = {
   pointSpacing: 0.6,
   /** Tracing stops when the creator turns more than this from the ribbon heading. */
   reversalAngle: (100 * Math.PI) / 180,
+  /** The ribbon heading is its direction over its first few metres: the slide it left from. */
+  headingSpan: 2.0,
   /** Tracing stops when the creator slows below this (obstruction). */
   obstructionSpeed: 3.0,
   boostMultiplier: 1.2,
@@ -211,4 +223,68 @@ export const SALT_FRONT = {
 export const ACTOR_VISION = {
   /** Maximum distance at which bots can see anything. */
   maxRange: 140,
+};
+
+/** Trios: squads of three, the launch rail drop, the closing salt front, flight logs and returns. */
+export const TRIOS = {
+  squads: 6,
+  /** Match start and return kit: a Dart with a full magazine, this much reserve, and a shield. */
+  kit: { reserve: 28, shield: 50 },
+  rail: {
+    /** Height of the rail, and the least clearance it keeps over the tallest geometry. */
+    height: 120,
+    clearance: 25,
+    speed: 28,
+    /** The rail stays this fraction of the map inside each edge. */
+    margin: 0.07,
+    /** Riders hang in single file, this far apart. */
+    spacing: 1.2,
+  },
+  dive: {
+    /**
+     * Horizontal and falling speed when gliding level, and when diving steeply (looking down).
+     * A level glide from the rail carries about 250 m.
+     */
+    speed: 26,
+    diveSpeed: 15,
+    fall: 12,
+    diveFall: 30,
+    accel: 26,
+    brake: 30,
+    /** Height above the ground where the fall starts to slow, and the touch-down speed. */
+    flareHeight: 20,
+    flareFall: 9,
+    /** Side spacing of followers around their leader. */
+    followSpacing: 3.5,
+    /** How far to the side a split squad heads. */
+    splitSpread: 32,
+  },
+  /** Seconds a flight log lasts on the ground after its carrier is eliminated. */
+  droppedLogTime: 30,
+  station: {
+    reach: 2.4,
+    /** A returned player drops in from this high above the station. */
+    launchHeight: 20,
+    /** A station in use is signalled to other squads this close. */
+    signalRange: 150,
+  },
+  /**
+   * The salt front. `radius` is a fraction of the map's half-width, `dps` applies outside the line
+   * from the moment that circle starts closing. Four announced phases, then the final squeeze.
+   */
+  zone: {
+    phases: [
+      { announce: 45, start: 135, end: 195, radius: 0.66, dps: 1.5 },
+      { announce: 260, start: 320, end: 380, radius: 0.46, dps: 3 },
+      { announce: 470, start: 520, end: 570, radius: 0.3, dps: 6 },
+      { announce: 575, start: 600, end: 630, radius: 0.16, dps: 12 },
+      { announce: 640, start: 660, end: 700, radius: 0, dps: 26 },
+    ],
+    /** Extra damage per second for every second the final squeeze has been closing. */
+    escalation: 0.2,
+  },
+  /** Nothing runs longer: the match is a draw. */
+  hardCap: 720,
+  /** Interaction priorities (revive is about 100, a door 40, a cable 30). */
+  priority: { station: 80, log: 70, loot: 50, near: 24, away: 18 },
 };

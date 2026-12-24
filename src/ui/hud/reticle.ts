@@ -13,9 +13,11 @@ import { zoomFor } from '../../sim/items/inventory';
 import { currentTarget } from '../../sim/squad/interact';
 import { wakeReady } from '../../sim/wake';
 import type { InteractCandidate } from '../../sim/types';
-import { clamp01, h, pulse, setClass, setShown, setStyle, setText, svg } from '../dom';
+import { compareItem } from '../compare';
+import { clamp01, h, pulse, setAttr, setClass, setShown, setStyle, setText, svg } from '../dom';
 import { fillKeycap, RichText } from '../glyphs';
 import { chevronUp } from '../icons';
+import { callBacks } from '../match-info';
 import { actorName } from './types';
 import type { HudFrame } from './types';
 
@@ -88,6 +90,8 @@ export class Reticle {
   private readonly promptKey = h('kbd', 'wl-key');
   private readonly promptHold = h('span', 'wl-prompt-hold', 'Hold');
   private readonly promptLabel = h('span', 'wl-prompt-label');
+  /** Second line: what taking the thing would change. */
+  private readonly promptDetail = h('span', 'wl-prompt-detail wl-off');
   private readonly progress: HTMLElement;
   private readonly progressLabel = h('span', 'wl-progress-label');
   private readonly progressTime = h('span', 'wl-progress-time');
@@ -108,7 +112,7 @@ export class Reticle {
     this.xh = h('div', 'wl-xh', h('i', 't'), h('i', 'b'), h('i', 'l'), h('i', 'r'), h('i', 'dot'), h('i', 'ring'));
     this.chevron = h('div', 'wl-wake-ready wl-off', chevronUp(), h('span', '', 'wake'));
     this.boost = h('div', 'wl-riding wl-off', chevronUp(), chevronUp());
-    this.prompt = h('div', 'wl-prompt wl-off', this.promptKey, this.promptHold, this.promptLabel);
+    this.prompt = h('div', 'wl-prompt wl-off', this.promptKey, this.promptHold, h('span', 'wl-prompt-text', this.promptLabel, this.promptDetail));
     this.progressHint = new RichText(h('span', 'wl-progress-hint'));
     this.progress = h(
       'div',
@@ -215,7 +219,8 @@ export class Reticle {
     let kind = '';
     if (active && it) {
       kind = it.kind;
-      label = it.kind === 'revive' ? `Reviving ${actorName(f.sim, it.targetId)}` : it.label;
+      const calling = it.kind === 'station' ? callBacks(f.sim).find((c) => c.by.id === me.id) : undefined;
+      label = it.kind === 'revive' ? `Reviving ${actorName(f.sim, it.targetId)}` : calling ? `Calling back ${calling.target.name}` : it.label;
       fraction = it.progress / Math.max(0.01, it.duration);
       remaining = it.duration - it.progress;
       hint = 'Release {interact} to cancel';
@@ -245,6 +250,7 @@ export class Reticle {
       if (f.time - this.targetAt >= 0.05 || f.time < this.targetAt) {
         this.targetAt = f.time;
         this.target = currentTarget(f.sim, me);
+        if (this.target) this.describe(f, this.target);
       }
     } else {
       this.target = null;
@@ -258,6 +264,26 @@ export class Reticle {
       setText(this.promptLabel, t.label);
       if (this.prompt.dataset.kind !== t.kind) this.prompt.dataset.kind = t.kind;
     }
+  }
+
+  private describe(f: HudFrame, t: InteractCandidate): void {
+    let text = '';
+    let tone = 'plain';
+    if (t.kind === 'loot') {
+      const item = f.sim.items.find((g) => g.id === t.targetId)?.item;
+      if (item) {
+        const c = compareItem(f.me, item);
+        text = c.blocked ?? c.detail;
+        tone = c.blocked ? 'blocked' : c.tone;
+      }
+    } else if (t.kind === 'log') {
+      text = 'Carry it to a launch station to bring your squadmate back';
+    } else if (t.kind === 'station') {
+      text = `Stay at the station for ${t.duration} s. The signal shows nearby.`;
+    }
+    setText(this.promptDetail, text);
+    setShown(this.promptDetail, text !== '');
+    setAttr(this.promptDetail, 'data-tone', tone);
   }
 
   private previews(f: HudFrame): void {

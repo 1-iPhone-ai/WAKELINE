@@ -6,6 +6,7 @@ import type { ModeHud } from '../../sim/mode';
 import type { Sim } from '../../sim/sim';
 import type { Actor } from '../../sim/types';
 import type { Glyphs } from '../glyphs';
+import type { Objective } from '../match-info';
 
 /** Everything a HUD component needs for one frame. Reused between frames. */
 export interface HudFrame {
@@ -22,6 +23,8 @@ export interface HudFrame {
   settings: Settings;
   glyphs: Glyphs;
   hud: ModeHud | null;
+  /** Trios places worth pointing at (logs, stations, landing mark). */
+  objectives: readonly Objective[];
   /** Viewport in CSS pixels. */
   width: number;
   height: number;

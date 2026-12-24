@@ -2,7 +2,12 @@
 import { SQUAD, VITALS } from '../../config/tuning';
 import { clone, flatForward, hdir, hlength } from '../../core/math';
 import type { Sim } from '../sim';
-import type { Actor, DamageRequest, DamageSource } from '../types';
+import type { Actor, DamageRequest, DamageSource, DownState } from '../types';
+
+/** Damage from a round also says which trigger pull it came from. */
+export type RoundDamage = DamageRequest & { shotId?: number };
+/** Remembers the pull that caused a down: its leftover pellets must not go on to finish the player. */
+type ShotDown = DownState & { shotId?: number };
 
 export function inGuardArc(a: Actor, from: { x: number; y: number; z: number }): boolean {
   const d = hdir(a.pos, from);
@@ -20,7 +25,10 @@ function noteContact(sim: Sim): void {
 
 export function applyDamage(sim: Sim, d: DamageRequest): void {
   const v = sim.actor(d.victim);
-  if (!v || v.life === 'out' || d.amount <= 0) return;
+  // Riders and divers (the Trios drop) cannot be hurt: landing is always safe.
+  if (!v || v.life === 'out' || v.dive || d.amount <= 0) return;
+  const shotId = (d as RoundDamage).shotId;
+  if (v.life === 'downed' && shotId !== undefined && (v.down as ShotDown).shotId === shotId) return;
   const attacker = d.attacker !== null ? sim.actor(d.attacker) ?? null : null;
   const hostile = attacker !== null && attacker.squad !== v.squad;
   v.lastHurtAt = sim.time;
@@ -65,7 +73,7 @@ export function applyDamage(sim: Sim, d: DamageRequest): void {
     v.shield = 0;
     sim.emit({ t: 'shieldBreak', attacker: d.attacker, victim: v.id, pos: d.pos });
   }
-  if (v.health <= 1e-6) downActor(sim, v, d.attacker, d.source);
+  if (v.health <= 1e-6) downActor(sim, v, d.attacker, d.source, shotId);
 }
 
 function clearActions(v: Actor): void {
@@ -85,7 +93,7 @@ function clearActions(v: Actor): void {
   m.boost = null;
 }
 
-export function downActor(sim: Sim, v: Actor, attackerId: number | null, source: DamageSource): void {
+export function downActor(sim: Sim, v: Actor, attackerId: number | null, source: DamageSource, shotId?: number): void {
   if (v.life !== 'alive') return;
   if (v.interaction?.kind === 'revive') {
     const t = sim.actor(v.interaction.targetId);
@@ -98,10 +106,11 @@ export function downActor(sim: Sim, v: Actor, attackerId: number | null, source:
   v.move.crouched = true;
   const attacker = attackerId !== null ? sim.actor(attackerId) ?? null : null;
   const credit = attacker && attacker.squad !== v.squad ? attacker : null;
-  v.down = {
+  const down: ShotDown = {
     bleed: SQUAD.bleedTime, guard: SQUAD.guardPool, health: SQUAD.downedHealth, guardUp: false,
-    downedBy: credit ? credit.id : null, downedAt: sim.time,
+    downedBy: credit ? credit.id : null, downedAt: sim.time, shotId,
   };
+  v.down = down;
   if (credit) {
     credit.stats.downs++;
     const helpers = new Set<number>();

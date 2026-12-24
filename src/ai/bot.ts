@@ -15,8 +15,8 @@ import { bestConsumable } from '../sim/combat/weapons';
 import type { Sim } from '../sim/sim';
 import { inReviveReach } from '../sim/squad/interact';
 import type { Actor, Device } from '../sim/types';
-import { BEHAVIORS } from './behaviors';
-import type { Ctx, Memory, Plan } from './behaviors';
+import { BEHAVIORS, provoked } from './behaviors';
+import type { Behavior, Ctx, Memory, Plan } from './behaviors';
 import {
   aimOff, aimPoint, bestSlot, chooseTarget, EFFECTIVE_RANGE, lookAngles, muzzleClear, newAim, newTrigger, pullTrigger,
   turnToward, wander,
@@ -30,6 +30,21 @@ import type { Profile } from './profile';
 import type { Member, Order, Squad } from './squad';
 import { Steering } from './steering';
 import * as T from './tactics';
+import { TRIOS_BEHAVIORS } from './trios/behaviors';
+import type { DropPlanner } from './trios/drop';
+import { gift, spareGun } from './trios/gear';
+import { Stash } from './trios/stash';
+import { useHands, useLook, useReach } from './trios/use';
+import type { Use } from './trios/use';
+
+const ALL_BEHAVIORS: readonly Behavior[] = [...TRIOS_BEHAVIORS, ...BEHAVIORS];
+
+/** The gun to have out when nothing is in sight: the first slot, unless the second is the real one. */
+function primarySlot(a: Actor): number {
+  const [first, second] = a.weapons;
+  if (!second || second.id === 'dart') return first ? 0 : 1;
+  return !first || first.id === 'dart' || (first.ammo === 0 && a.ammo[WEAPONS[first.id].ammo] === 0) ? 1 : 0;
+}
 
 /**
  * Landmark name for callouts: the first area containing the point (maps list specific places
@@ -83,16 +98,25 @@ export class Bot implements Member {
   private hot: Vec3[] = [];
   /** Using a consumable this tick (or about to): hands off the gun until it is in. */
   private patching = false;
+  /** Trios: the supplies this bot knows of. */
+  private readonly stash = new Stash();
+  /** When the current errand came within reach, and when it was last acted on. */
+  private reachedAt = -1;
+  private usedAt = -100;
+  private lastGiftAt = -100;
+  private usedOn = -1;
+  private reported = '';
   why = 'just arrived';
 
   constructor(
-    readonly id: number, private readonly profile: Profile, private readonly rng: Rng, nav: NavGraph, stats: NavStats,
+    readonly id: number, private readonly profile: Profile, private readonly rng: Rng,
+    private readonly nav: NavGraph, stats: NavStats, private readonly drops: DropPlanner,
   ) {
     this.senses = new Perception(profile, rng);
     this.steering = new Steering(nav, stats, rng);
     this.memory = {
       spot: null, spotGoal: '', spotAt: -100, spotThreat: vec(), side: rng.chance(0.5) ? 1 : -1, screenedAt: -100,
-      clearFor: -1, clearSince: 0, brokeOffAt: -100,
+      clearFor: -1, clearSince: 0, brokeOffAt: -100, rotating: 0,
     };
   }
 
@@ -102,6 +126,11 @@ export class Bot implements Member {
 
   destination(): Vec3 | null {
     return this.steering.destination();
+  }
+
+  /** A teammate pointed at an item. */
+  pointedAt(sim: Sim, item: number): void {
+    this.stash.tell(sim, item);
   }
 
   path(): Vec3[] {
@@ -124,11 +153,10 @@ export class Bot implements Member {
     cmd.actions.length = 0;
     if (me.life === 'out' || me.dive) {
       this.cast = null;
+      this.plan = null;
       this.engaged = -1;
-      // Leave the launch rail once over land; the dive itself follows the leader.
-      if (me.dive?.phase === 'rail' && !allies.some((a) => a.human) && sim.time > 6 + (me.squad % 5) * 1.5) {
-        cmd.actions.push({ type: 'jumpOff' });
-      }
+      // The leader of a squad without a player picks the landing; the dive itself needs no input.
+      this.drops.ride(sim, me, allies, cmd, this.rng);
       this.held = 0;
       return cmd;
     }
@@ -139,6 +167,7 @@ export class Bot implements Member {
       this.notice(sim, me, squad, cmd);
     }
     if ((sim.tick + me.id) % 30 === 0) senses.forget(sim);
+    if ((sim.tick + me.id * 7) % 30 === 0 && (sim.items.length || sim.crates.length)) this.stash.scan(sim, me);
 
     const hurtNow = senses.hurtAt > this.sawHurtAt + 1;
     if (hurtNow) this.sawHurtAt = senses.hurtAt;
@@ -149,6 +178,7 @@ export class Bot implements Member {
 
     this.act(sim, me, squad, allies, cmd);
     this.talk(sim, me, squad, allies, cmd);
+    if ((sim.tick + me.id * 5) % 20 === 0) this.share(sim, me, allies, cmd);
 
     cmd.pressed |= cmd.held & ~this.held;
     cmd.released |= this.held & ~cmd.held;
@@ -185,6 +215,11 @@ export class Bot implements Member {
       const c = threats[i]!;
       if (sim.time - c.updatedAt < 8) eyes.push(T.up(c.pos, T.STAND_EYE));
     }
+    // Our own hands took it: no need to look to know it is gone.
+    if (this.usedOn >= 0 && !sim.items.some((g) => g.id === this.usedOn)) {
+      this.stash.items.delete(this.usedOn);
+      this.usedOn = -1;
+    }
     let crowded: Vec3[] | null = null;
     const ctx: Ctx = {
       sim, me, profile: this.profile, rng: this.rng, senses: this.senses, squad, memory: this.memory, allies,
@@ -192,11 +227,12 @@ export class Bot implements Member {
         return (crowded ??= crowd(allies));
       },
       threats, eyes, zone: T.safeCircle(sim, 6), spend,
+      stash: this.stash, stalled: this.steering.stalled, reachable: (p) => this.nav.reachable(me.pos, p),
     };
 
-    let best = BEHAVIORS[BEHAVIORS.length - 1]!;
+    let best = ALL_BEHAVIORS[ALL_BEHAVIORS.length - 1]!;
     let bestScore = 0;
-    for (const b of BEHAVIORS) {
+    for (const b of ALL_BEHAVIORS) {
       let s = b.score(ctx);
       if (s <= 0) continue;
       if (b.goal === this.plan?.goal) s += 30;
@@ -225,6 +261,8 @@ export class Bot implements Member {
       if (target && !this.senses.track(sim, me, target)) target = null;
       // Running out of the salt (or away from a frag) beats trading at range.
       if (target && plan.sprint && (plan.goal === 'zone' || plan.goal === 'evade') && hdistance(me.pos, target.pos) > 18) target = null;
+      // Trios: a long pot shot only starts a fight nobody asked for.
+      if (target && sim.rules.id === 'trios' && hdistance(me.pos, target.pos) > 55 && !provoked(sim, me, allies)) target = null;
     }
     this.engaged = target?.id ?? -1;
 
@@ -232,6 +270,14 @@ export class Bot implements Member {
     const hit = sim.time - this.senses.hurtAt;
     const rushed = !!target && (hdistance(me.pos, target.pos) < 9 || hit < (me.heal ? 0.3 : 1));
     this.patching = alive && !rushed && (me.heal ? true : plan.heal && !me.reload && bestConsumable(me) !== null);
+
+    // Within reach of an errand (and nobody close in the sights): stand still and see to it.
+    const use = alive && !this.cast && !committed ? plan.use : null;
+    const working = use !== null && (channeling || ((!target || hdistance(me.pos, target.pos) > 20) && useReach(sim, me, use)));
+    if (!working) this.reachedAt = -1;
+    else if (this.reachedAt < 0) this.reachedAt = sim.time;
+    const facing = working && use.kind !== 'item';
+    if (facing) target = null;
 
     // Gadgets.
     if (this.cast) {
@@ -249,15 +295,19 @@ export class Bot implements Member {
     }
 
     // Eyes.
-    if (!this.cast) {
+    if (facing) {
+      const goal = lookAngles(me, useLook(use));
+      turnToward(me, goal.yaw, goal.pitch, this.profile, 1, cmd);
+    } else if (!this.cast) {
       if (target) this.shoot(sim, me, target, cmd);
       else this.lookAround(sim, me, plan, cmd);
     }
+    if (working) this.work(sim, me, use, cmd);
 
     // Feet.
     const yaw = me.yaw + cmd.dYaw;
     const reviving = plan.revive !== null && alive;
-    if (!channeling && !reviving) {
+    if (!channeling && !reviving && !working) {
       this.steering.setDestination(plan.dest, plan.stop);
       const near = !!plan.dest && hdistance(me.pos, plan.dest) < 1.6;
       const sprint = (plan.sprint || committed) && alive && !target && !me.heal && !this.cast;
@@ -288,10 +338,44 @@ export class Bot implements Member {
     }
     if (plan.guard) cmd.held |= Btn.Ads;
 
-    if (alive && !channeling && !reviving && !this.cast && !me.throwState && !me.ability.preview) {
+    if (alive && !channeling && !reviving && !working && !this.cast && !me.throwState && !me.ability.preview) {
       this.hands(sim, me, target, plan, cmd);
     } else if (me.ability.preview && !this.cast) cmd.actions.push({ type: 'cancel' });
     void squad;
+  }
+
+  /** Take, open or call, a beat after arriving (the sim decides whether it works). */
+  private work(sim: Sim, me: Actor, use: Use, cmd: Command): void {
+    if (use.kind === 'station' && me.interaction?.kind === 'station') return useHands(sim, me, use, cmd);
+    if (me.heal || me.interaction || sim.time - this.reachedAt < 0.2 || sim.time - this.usedAt < 0.5) return;
+    if (use.kind !== 'item') {
+      const goal = lookAngles(me, useLook(use));
+      if (aimOff(me, cmd, goal.yaw, goal.pitch) > 0.3) return;
+    }
+    // Tried just before and it is still there: something is wrong with it.
+    if (use.kind === 'item' && this.usedOn === use.id && sim.time - this.usedAt < 1.5) return this.stash.avoid(`i${use.id}`, sim.time + 20);
+    this.usedAt = sim.time;
+    this.usedOn = use.kind === 'item' ? use.id : -1;
+    // Look again as soon as it has happened.
+    this.nextThink = Math.min(this.nextThink, sim.time + 0.05);
+    useHands(sim, me, use, cmd);
+  }
+
+  /** Hand a squadmate standing by something they are short of. */
+  private share(sim: Sim, me: Actor, allies: readonly Actor[], cmd: Command): void {
+    if (me.life !== 'alive' || me.interaction || sim.time - this.lastGiftAt < 4 || (!sim.items.length && !sim.crates.length)) return;
+    if (this.visibleAt > sim.time - 4) return;
+    for (const a of allies) {
+      if (a.life !== 'alive' || a.dive || hdistance(me.pos, a.pos) > 2.8) continue;
+      const gun = spareGun(me, a);
+      const slot = gun === null ? gift(me, a) : null;
+      if (gun === null && slot === null) continue;
+      this.lastGiftAt = sim.time;
+      cmd.actions.push(gun !== null
+        ? { type: 'inventory', inv: { op: 'dropWeapon', slot: gun } }
+        : { type: 'inventory', inv: { op: 'transfer', slot: slot!, to: a.id } });
+      return;
+    }
   }
 
   /** A squadmate behind us who could use a wake. */
@@ -393,18 +477,19 @@ export class Bot implements Member {
       cmd.held |= slot === 0 ? Btn.Slot1 : Btn.Slot2;
       this.lastSwapAt = sim.time;
     };
+    const primary = primarySlot(me);
     if (target) {
       const slot = bestSlot(me, d);
       // Drawing is never held back; trading one drawn gun for the other is.
       if (me.holstered || (slot !== me.active && swapAllowed)) select(slot);
     } else if (me.holstered) {
-      if (!plan.holster && swapAllowed) select(0);
+      if (!plan.holster && swapAllowed) select(primary);
     } else if (plan.holster && sim.time - this.visibleAt > 10) {
       if (swapAllowed) {
         cmd.held |= Btn.Holster;
         this.lastSwapAt = sim.time;
       }
-    } else if (me.active !== 0 && me.weapons[0] && sim.time - this.visibleAt > 3 && sim.time - this.lastSwapAt > 3) select(0);
+    } else if (me.active !== primary && me.weapons[primary] && sim.time - this.visibleAt > 3 && sim.time - this.lastSwapAt > 3) select(primary);
 
     const w = me.weapons[me.active];
     if (w && !me.holstered && !me.reload && me.ammo[WEAPONS[w.id].ammo] > 0) {
@@ -443,6 +528,21 @@ export class Bot implements Member {
       this.lastShieldCallAt = now;
       squad.callout(sim, cmd, 'Need shields');
     }
+    this.reportReturn(sim, me, squad, cmd);
+  }
+
+  /** Trios: tell the player when their flight log, or a squadmate's, is safe or being called in. */
+  private reportReturn(sim: Sim, me: Actor, squad: Squad, cmd: Command): void {
+    const channeling = me.interaction?.kind === 'station';
+    const log = sim.logs.find((l) => l.holder === me.id);
+    if (!log) return;
+    const who = sim.actor(log.actor);
+    const whose = who?.human ? 'your' : `${who?.name}'s`;
+    // Each is said once; the squad's rate limit holds a second one back until there is room.
+    const line = channeling ? `Calling ${who?.human ? 'you' : who?.name} back, cover me` : `Got ${whose} flight log`;
+    if (line === this.reported || sim.time - squad.lastCalloutAt < 3.5) return;
+    this.reported = line;
+    squad.callout(sim, cmd, line);
   }
 
   private answer(sim: Sim, me: Actor, squad: Squad, o: Order): { text: string; accept: boolean } {
@@ -481,8 +581,11 @@ export class Bot implements Member {
         if (rescue?.rescuer === me.id) return yes('Reviving, hang on');
         if (rescue?.cover === me.id) return yes(`Covering ${where}`);
         return yes(hdistance(me.pos, o.pos) > 40 ? 'Too far, hold out' : 'Coming');
-      case 'ammo':
+      case 'ammo': {
+        const asker = sim.actor(o.author);
+        if (asker && (sim.items.length || sim.crates.length) && gift(me, asker) !== null) return yes('On my way');
         return yes(me.ammo.light + me.ammo.heavy + me.ammo.shells < 40 ? 'Low myself' : me.shield < 25 ? 'Need shields' : 'Stay close');
+      }
       default:
         return yes('Copy');
     }

@@ -220,6 +220,8 @@ export class Perception {
       case 'wakeStart': actor = e.creator; pos = e.pos; range = 30; break;
       case 'wakeJump': actor = e.rider; range = 20; break;
       case 'throw': actor = e.actor; range = 10; break;
+      // A launch station calling someone back is loud.
+      case 'station': if (e.phase !== 'start') return; actor = e.actor; pos = e.pos; range = 90; break;
       case 'explosion': this.listen(sim, me, e.pos, 90); return;
       case 'cloud': this.listen(sim, me, e.pos, 35); return;
       default: return;

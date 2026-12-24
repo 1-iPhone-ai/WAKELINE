@@ -47,15 +47,46 @@ function wishDirection(a: Actor, c: Command): Vec3 {
   return vec(f.x * y + r.x * x, 0, f.z * y + r.z * x);
 }
 
+/** Speed limit while a consumable is being used. */
+const USE_SPEED = MOVE.runSpeed * MOVE.consumableMultiplier;
+
+function weaponMult(a: Actor): number {
+  const w = a.holstered ? null : a.weapons[a.active];
+  return w ? WEAPONS[w.id].moveMult : 1;
+}
+
+/** Sprint speed with what is in hand, before anything passing (aim, recovery, a wake). */
+function sprintSpeedOf(a: Actor): number {
+  return (a.holstered ? MOVE.holsteredSprintSpeed : MOVE.sprintSpeed) * weaponMult(a);
+}
+
+/** Sprint speed right now: the boosted one while riding a wake. */
+function rideSprintSpeed(sim: Sim, a: Actor): number {
+  const s = sprintSpeedOf(a);
+  const b = a.move.boost;
+  return b && b.until >= sim.time ? Math.max(s, Math.min(s * WAKE.boostMultiplier, WAKE.boostSpeedCap)) : s;
+}
+
+/** Cut horizontal speed down to `max`, keeping its direction. */
+function limitSpeed(a: Actor, max: number): void {
+  const s = hlength(a.vel);
+  if (s <= max) return;
+  a.vel.x *= max / s;
+  a.vel.z *= max / s;
+}
+
+/** No slide while patching up or shaking off a long fall. */
+function canSlide(sim: Sim, a: Actor): boolean {
+  return !a.heal && sim.time >= a.move.recoverUntil;
+}
+
 /** Ground speed the actor is currently trying to reach. */
 export function groundSpeed(sim: Sim, a: Actor, c: Command): number {
   const m = a.move;
   if (a.life === 'downed') return MOVE.downedSpeed;
-  let s = m.crouched ? MOVE.crouchSpeed : m.sprinting ? (a.holstered ? MOVE.holsteredSprintSpeed : MOVE.sprintSpeed) : MOVE.runSpeed;
-  const w = a.holstered ? null : a.weapons[a.active];
-  if (w) s *= WEAPONS[w.id].moveMult;
+  let s = !m.crouched && m.sprinting ? sprintSpeedOf(a) : (m.crouched ? MOVE.crouchSpeed : MOVE.runSpeed) * weaponMult(a);
   if (a.ads > 0) s *= 1 - (1 - MOVE.adsMultiplier) * a.ads;
-  if (a.heal) s = Math.min(s, MOVE.runSpeed * MOVE.consumableMultiplier);
+  if (a.heal) s = Math.min(s, USE_SPEED);
   if (a.interaction && (a.interaction.kind === 'revive' || a.interaction.kind === 'station')) s = 0;
   if (c.moveY < -0.1) s *= MOVE.backpedalMultiplier;
   if (sim.time < m.recoverUntil) s *= MOVE.hardLandingSpeedMult;
@@ -101,12 +132,13 @@ function updateStance(sim: Sim, a: Actor, c: Command): void {
   }
   const wantCrouch = held(c, Btn.Crouch) || pressed(c, Btn.Crouch);
   if (m.sliding) {
-    // Releasing ends the slide, unless there is no room to stand up yet.
-    if (!wantCrouch && canStand(sim, a)) endSlide(sim, a, false);
+    // Releasing ends the slide, unless there is no room to stand up yet. So does using a consumable.
+    if (a.heal) endSlide(sim, a, wantCrouch);
+    else if (!wantCrouch && canStand(sim, a)) endSlide(sim, a, false);
     return;
   }
   if (wantCrouch) {
-    if (m.grounded && pressed(c, Btn.Crouch) && hlength(a.vel) >= MOVE.slideEntrySpeed) {
+    if (m.grounded && pressed(c, Btn.Crouch) && hlength(a.vel) >= MOVE.slideEntrySpeed && canSlide(sim, a)) {
       enterSlide(sim, a);
       return;
     }
@@ -123,7 +155,10 @@ function updateSprint(sim: Sim, a: Actor, c: Command): void {
     a.life === 'alive' && !m.crouched && !m.sliding && !(held(c, Btn.Ads) && !a.adsLatch) && sim.time >= m.sprintBlockedUntil &&
     !a.heal && !a.interaction && !a.throwState && !a.melee;
   m.sprinting = want && allowed;
-  if (m.sprinting && m.grounded && hlength(a.vel) >= MOVE.slideRegainSpeed) {
+  // The next slide impulse is earned back at sprint speed: speed left over from a slide does not count.
+  const speed = hlength(a.vel);
+  const slowest = sprintSpeedOf(a) * MOVE.slideRegainFraction;
+  if (m.sprinting && m.grounded && speed >= slowest && speed <= rideSprintSpeed(sim, a) + MOVE.slideRegainSlack) {
     m.regainTime += DT;
     if (m.regainTime >= MOVE.slideRegainTime) m.slideReady = true;
   } else {
@@ -186,6 +221,8 @@ function groundMove(sim: Sim, a: Actor, c: Command, wish: Vec3): void {
       v = rotateToward(v, wish, MOVE.overspeedSteerRate * DT);
       decel = MOVE.overspeedDecel;
     }
+    // A consumable limits movement there and then: carried speed is braked, not coasted.
+    if (a.heal) decel = MOVE.groundDecel;
     const ns = Math.max(target, cur - decel * DT);
     const vl = hlength(v);
     a.vel.x = vl > 0 ? (v.x / vl) * ns : 0;
@@ -215,7 +252,7 @@ function airMove(a: Actor, wish: Vec3): void {
     const cur = hlength(a.vel);
     let nx = a.vel.x + wish.x * MOVE.airAccel * DT;
     let nz = a.vel.z + wish.z * MOVE.airAccel * DT;
-    const max = Math.max(cur, MOVE.airControlSpeed * wl);
+    const max = Math.max(cur, (a.heal ? USE_SPEED : MOVE.airControlSpeed) * wl);
     const s = Math.hypot(nx, nz);
     if (s > max) {
       nx *= max / s;
@@ -307,6 +344,10 @@ export function startMantle(sim: Sim, a: Actor, reach: number): boolean {
 function beginMantle(a: Actor, kind: 'mantle' | 'vault', mid: Vec3, to: Vec3, duration: number, exitVel: Vec3, endCrouched: boolean): void {
   const m = a.move;
   m.mantle = { kind, from: clone(a.pos), mid, to, t: 0, duration, exitVel, endCrouched };
+  // Mantling off the ground starts a new airborne sequence here, and spends the edge grace:
+  // cancelling in mid-air gives no free jump and no height to climb from.
+  if (m.grounded) m.launchY = a.pos.y;
+  m.coyote = 0;
   m.sliding = false;
   m.sprinting = false;
   m.grounded = false;
@@ -323,6 +364,8 @@ function updateMantle(sim: Sim, a: Actor, c: Command): void {
     m.mantle = null;
     m.mantleBlockedUntil = sim.time + 0.45;
     m.grounded = false;
+    // Letting go is a drop, not a springboard: no rebound off the ledge just left.
+    m.reboundUsed = true;
     const back = normalize(vec(mt.from.x - mt.to.x, 0, mt.from.z - mt.to.z));
     set(a.vel, back.x * 1.5, 0, back.z * 1.5);
     return;
@@ -336,6 +379,7 @@ function updateMantle(sim: Sim, a: Actor, c: Command): void {
   if (u >= 1) {
     copy(a.pos, mt.to);
     copy(a.vel, mt.exitVel);
+    if (a.heal) limitSpeed(a, USE_SPEED);
     m.mantle = null;
     m.crouched = mt.endCrouched || !canStand(sim, a);
     m.grounded = mt.kind === 'mantle';
@@ -395,6 +439,7 @@ function tryRebound(sim: Sim, a: Actor): boolean {
       a.vel.x = (a.vel.x - n.x * vn) * 0.8 + n.x * MOVE.reboundPush;
       a.vel.z = (a.vel.z - n.z * vn) * 0.8 + n.z * MOVE.reboundPush;
       a.vel.y = MOVE.reboundUp;
+      if (a.heal) limitSpeed(a, USE_SPEED);
       m.reboundUsed = true;
       m.jumpBuffer = 0;
       sim.emit({ t: 'sound', actor: a.id, kind: 'rebound', pos: clone(a.pos), loud: 16 });
@@ -412,6 +457,8 @@ function tryJump(sim: Sim, a: Actor, c: Command): void {
     if (m.jumpBuffer <= 0) return;
     // A ledge right in front takes priority over hopping.
     if (startMantle(sim, a, MOVE.mantleMaxHeight)) return;
+    // No spring in the legs until a long fall is shaken off.
+    if (sim.time < m.recoverUntil) return;
     if (!canStand(sim, a)) return;
     const wasSliding = m.sliding;
     a.vel.y = MOVE.jumpSpeed;
@@ -423,6 +470,8 @@ function tryJump(sim: Sim, a: Actor, c: Command): void {
     m.crouched = false;
     if (wasSliding) launchWake(sim, a);
     applyBoostJump(sim, a);
+    // Hopping is no way round the limit while using a consumable.
+    if (a.heal) limitSpeed(a, USE_SPEED);
     sim.emit({ t: 'sound', actor: a.id, kind: 'jump', pos: clone(a.pos), loud: 14 });
     return;
   }
@@ -454,12 +503,14 @@ export function attachCable(sim: Sim, a: Actor, id: number, t: number): boolean 
   const cable = sim.map.cables[id];
   if (!cable || a.life !== 'alive') return false;
   const u = normalize(vec(cable.b.x - cable.a.x, cable.b.y - cable.a.y, cable.b.z - cable.a.z));
+  const len = distance(cable.a, cable.b);
   const look = forwardFromAngles(a.yaw, 0);
-  const dir: 1 | -1 = dot(look, u) >= 0 ? 1 : -1;
-  if ((dir === 1 && t > 0.99) || (dir === -1 && t < 0.01)) return false;
+  // At either end there is only one way to go, whichever way the rider happens to look.
+  const dir: 1 | -1 = t * len < MOVE.cableEndZone ? 1 : (1 - t) * len < MOVE.cableEndZone ? -1 : dot(look, u) >= 0 ? 1 : -1;
   const along = dot(a.vel, u) * dir;
   const m = a.move;
   m.cable = { cableId: id, t, dir, speed: Math.max(along, 3) };
+  m.coyote = 0; // no edge grace left over for after the ride
   m.sliding = false;
   m.crouched = false;
   m.sprinting = false;
@@ -658,7 +709,16 @@ function findGround(sim: Sim, a: Actor, wasGrounded: boolean): void {
 
 function onLand(sim: Sim, a: Actor, c: Command, fallSpeed: number): void {
   const m = a.move;
-  if (fallSpeed > MOVE.hardLandingSpeed) m.recoverUntil = sim.time + MOVE.hardLandingRecovery;
+  if (fallSpeed > MOVE.hardLandingSpeed) {
+    m.recoverUntil = sim.time + MOVE.hardLandingRecovery;
+    // The fall takes the momentum with it. Only velocity changes: the view is left alone.
+    a.vel.x *= MOVE.hardLandingSpeedMult;
+    a.vel.z *= MOVE.hardLandingSpeedMult;
+  } else if (m.airTime >= MOVE.landingScrubAirTime) {
+    // Touching down scrubs off some of the speed above a sprint: a slide-jump keeps all of it
+    // in the air, but hop after hop cannot carry it on for ever.
+    limitSpeed(a, Math.max(rideSprintSpeed(sim, a), hlength(a.vel) - MOVE.landingScrub));
+  }
   sim.emit({ t: 'sound', actor: a.id, kind: 'land', pos: clone(a.pos), loud: fallSpeed > 8 ? 26 : 14 });
   m.reboundUsed = false;
   m.climbUsed = false;
@@ -670,7 +730,7 @@ function onLand(sim: Sim, a: Actor, c: Command, fallSpeed: number): void {
     }
     m.boostJumpFrom = null;
   }
-  if (held(c, Btn.Crouch) && hlength(a.vel) >= MOVE.slideEntrySpeed && a.life === 'alive') enterSlide(sim, a);
+  if (held(c, Btn.Crouch) && hlength(a.vel) >= MOVE.slideEntrySpeed && a.life === 'alive' && canSlide(sim, a)) enterSlide(sim, a);
 }
 
 function recoverOutOfBounds(sim: Sim, a: Actor): void {

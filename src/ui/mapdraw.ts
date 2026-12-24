@@ -33,6 +33,31 @@ function polygons(b: Brush): { x: number; z: number }[][] {
   return out;
 }
 
+export interface MapFit {
+  /** Canvas pixels per meter. */
+  k: number;
+  ox: number;
+  oy: number;
+  px(x: number): number;
+  pz(z: number): number;
+  worldX(px: number): number;
+  worldZ(py: number): number;
+}
+
+/** Where a north-up map image lands in a w×h canvas (letterboxed), both ways. */
+export function fitMap(image: Pick<MapImage, 'minX' | 'minZ' | 'width' | 'depth'>, w: number, h: number): MapFit {
+  const k = Math.min(w / image.width, h / image.depth);
+  const ox = (w - image.width * k) / 2;
+  const oy = (h - image.depth * k) / 2;
+  return {
+    k, ox, oy,
+    px: (x) => ox + (x - image.minX) * k,
+    pz: (z) => oy + (z - image.minZ) * k,
+    worldX: (px) => image.minX + (px - ox) / k,
+    worldZ: (py) => image.minZ + (py - oy) / k,
+  };
+}
+
 export function renderMapImage(map: MapDef, pxPerMeter: number, contrast: boolean): MapImage {
   const { min, max } = map.bounds;
   const width = max.x - min.x;

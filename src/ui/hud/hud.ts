@@ -3,6 +3,8 @@ import type { Screen, UiDeps, UiFrame } from '../../app/contracts';
 import type { Sim } from '../../sim/sim';
 import { h, setClass, setShown } from '../dom';
 import type { Glyphs } from '../glyphs';
+import { objectives } from '../match-info';
+import { DropPanel } from './drop';
 import { Feed } from './feed';
 import { Indicators } from './indicators';
 import { Minimap } from './minimap';
@@ -17,6 +19,7 @@ import { DamageNumbers, WorldMarks } from './world';
 export class Hud {
   readonly el: HTMLElement;
   private readonly reticle = new Reticle();
+  private readonly drop = new DropPanel();
   private readonly indicators = new Indicators();
   private readonly vitals = new Vitals();
   private readonly arsenal = new Arsenal();
@@ -57,10 +60,11 @@ export class Hud {
       this.diagnostics.el,
       this.indicators.el,
       this.reticle.el,
+      this.drop.el,
       this.downed.el,
       this.wheel.el,
-      this.mode.banner,
-      h('div', 'wl-hud-top', this.compass.el, this.mode.el, this.outside.el),
+      // The banner flows below the mode text, so a large interface size cannot print one on the other.
+      h('div', 'wl-hud-top', h('div', 'wl-hud-head', this.compass.el, this.mode.el, this.outside.el), this.mode.banner),
       h('div', 'wl-hud-topleft', this.feed.el),
       h('div', 'wl-hud-topright', this.minimap.el, this.squadsLeft.el, this.mode.lines),
       h('div', 'wl-hud-bottomleft', this.squad.el, this.vitals.el),
@@ -98,6 +102,7 @@ export class Hud {
     f.settings = store.settings;
     f.glyphs = this.glyphs;
     f.hud = frame.hud;
+    f.objectives = objectives(sim, me);
     f.width = this.width;
     f.height = this.height;
 
@@ -121,6 +126,7 @@ export class Hud {
     setClass(this.el, 'wl-bars-hidden', screen === 'eliminated');
     setClass(this.el, 'wl-me-downed', f.self && me.life === 'downed');
     this.compass.update(f);
+    this.drop.update(f);
     this.outside.update(f);
     this.minimap.update(f);
     this.marks.update(f, renderer);

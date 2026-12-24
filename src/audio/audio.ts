@@ -16,7 +16,8 @@ export const CUES: string[] = [
   ...WEAPON_IDS.map((w) => `shot.${w}`), 'weapon.reload', 'weapon.dry', 'weapon.swap', 'weapon.melee',
   'hit.flesh', 'hit.shield', 'hit.head', 'shield.break', 'down', 'elim', 'revive.start', 'revive.done',
   'heal.start', 'heal.done', 'throw', 'explosion', 'cloud', 'device.deploy', 'device.destroyed', 'device.trip',
-  'sensor.ping', 'ping', 'door', 'pickup', 'station.start', 'station.done', 'salt.front', 'round.start', 'round.end',
+  'sensor.ping', 'ping', 'door', 'pickup', 'station.start', 'station.cancel', 'station.done', 'station.return',
+  'salt.front', 'round.start', 'round.end',
 ];
 
 interface Positional {
@@ -67,6 +68,11 @@ export function cuesFor(e: GameEvent, sim: Sim | null): Positional[] {
       return [{ cue: 'salt.front', gain: 0.9 }];
     case 'door':
       return [{ cue: 'door', pos: e.pos, gain: 0.7 }];
+    // What is heard of a call-back is also shown: the feed line, the station's beam and the map mark.
+    case 'station':
+      return [{ cue: `station.${e.phase}`, pos: e.pos, gain: e.phase === 'cancel' ? 0.7 : 1 }];
+    case 'returned':
+      return [{ cue: 'station.return', pos: e.pos, gain: 0.9 }];
     case 'heal':
       return e.phase === 'start' ? [{ cue: 'heal.start', pos: e.pos, gain: 0.5 }] : e.phase === 'done' ? [{ cue: 'heal.done', pos: e.pos, gain: 0.5 }] : [];
     case 'round':

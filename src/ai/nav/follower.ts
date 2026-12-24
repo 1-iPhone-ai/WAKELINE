@@ -6,13 +6,13 @@
 import { DT } from '../../config/game';
 import { MOVE } from '../../config/tuning';
 import type { Vec3 } from '../../core/math';
-import { clamp, clone, hdistance, hlength, wrapAngle } from '../../core/math';
+import { clamp, clone, hdistance, hlength, vec, wrapAngle } from '../../core/math';
 import { Btn } from '../../sim/commands';
 import type { Command } from '../../sim/commands';
 import { cableInReach, canStand } from '../../sim/movement';
 import type { Sim } from '../../sim/sim';
-import { currentTarget } from '../../sim/squad/interact';
 import type { Actor } from '../../sim/types';
+import { pressFor } from '../press';
 import { flightTime } from './geom';
 import { NavMesh } from './mesh';
 import type { FollowOptions, FollowResult, NavGraph, NavStats, PathFollower, Waypoint } from './types';
@@ -35,6 +35,9 @@ interface Penalty {
   r: number;
   until: number;
 }
+
+/** Search allowance for a downed actor: far more ground than a crawl covers before bleeding out. */
+const CRAWL_NODES = 4000;
 
 const yawTo = (dx: number, dz: number) => Math.atan2(-dx, -dz);
 const facing = (viewYaw: number, yaw: number, tolerance: number) => Math.abs(wrapAngle(viewYaw - yaw)) <= tolerance;
@@ -104,6 +107,9 @@ class Follower implements PathFollower {
   private waitTick = -1;
   private nudgeUntil = 0;
   private nudge = { x: 0, z: 0 };
+  /** Where and when the body last got anywhere. */
+  private freeAt = 0;
+  private readonly freePos = vec();
 
   constructor(nav: NavGraph, stats?: NavStats) {
     this.nav = nav;
@@ -168,6 +174,7 @@ class Follower implements PathFollower {
       this.doorPressAt = -100;
       clonePos(this.last, actor.pos);
       this.groundY = actor.pos.y;
+      this.free(actor, sim.time);
     }
     const dest = this.dest;
     if (!dest) {
@@ -181,6 +188,7 @@ class Follower implements PathFollower {
       // Not driven for a while (the caller had other business): restart the progress clock.
       this.bestAt = now;
       this.best = Infinity;
+      this.free(actor, now);
       if (this.phase !== 'go' && m.grounded) {
         this.phase = 'go';
         this.tries = 0;
@@ -314,7 +322,9 @@ class Follower implements PathFollower {
           return cost;
         }
       : undefined;
-    const path = this.nav.findPath(actor.pos, dest, avoid, { walkOnly: actor.life !== 'alive' });
+    // A crawl is short: somewhere it cannot walk to must not cost a search of the whole map.
+    const crawl = actor.life !== 'alive';
+    const path = this.nav.findPath(actor.pos, dest, avoid, { walkOnly: crawl, maxNodes: crawl ? CRAWL_NODES : undefined });
     this.phase = 'go';
     this.tries = 0;
     this.lined = false;
@@ -511,13 +521,7 @@ class Follower implements PathFollower {
         out.travelYaw = yaw;
       } else steer(cmd, opts.viewYaw, 0, 0, 0);
       if (!facing(opts.viewYaw, yaw, 0.9)) this.wait(ctx);
-      else if (sim.time - this.doorPressAt > 0.5) {
-        const target = currentTarget(sim, actor);
-        if (target?.kind === 'door' && target.targetId === wp.ref) {
-          press(cmd, Btn.Interact);
-          this.doorPressAt = sim.time;
-        }
-      }
+      else if (sim.time - this.doorPressAt > 0.5 && pressFor(sim, actor, cmd, 'door', wp.ref)) this.doorPressAt = sim.time;
       return true;
     }
     return false;
@@ -757,14 +761,7 @@ class Follower implements PathFollower {
     const cz = cable.b.z - cable.a.z;
     const dir = (wp.pos.x - this.from.x) * cx + (wp.pos.z - this.from.z) * cz >= 0 ? 1 : -1;
     const yaw = yawTo(cx * dir, cz * dir);
-    const grab = () => {
-      const near = cableInReach(sim, actor);
-      if (!near || near.id !== cable.id) return false;
-      const target = currentTarget(sim, actor);
-      if (target?.kind !== 'cable' || target.targetId !== cable.id) return false;
-      press(cmd, Btn.Interact);
-      return true;
-    };
+    const grab = () => cableInReach(sim, actor)?.id === cable.id && pressFor(sim, actor, cmd, 'cable', cable.id);
     if (m.cable) {
       if (this.phase !== 'ride') this.setPhase(ctx, 'ride');
       out.faceYaw = yaw;
@@ -851,6 +848,30 @@ class Follower implements PathFollower {
     ctx.out.stalled = true;
   }
 
+  /**
+   * Wishing to move and standing dead still means caught on a corner, a door jamb say. Replans toward
+   * a moving target keep restarting the progress clock, so this watches the body itself.
+   */
+  private unpin(ctx: Ctx): void {
+    const { sim, actor } = ctx;
+    const wp = this.route[this.index];
+    const still = actor.move.grounded && hlength(actor.vel) < 0.3 && hdistance(actor.pos, this.freePos) < 0.2;
+    if (!wp || !still) this.free(actor, sim.time);
+    else if (sim.time - this.freeAt > 0.6) {
+      // Closing the smaller offset first slides off it.
+      const dx = wp.pos.x - actor.pos.x;
+      const dz = wp.pos.z - actor.pos.z;
+      this.nudge = Math.abs(dx) < Math.abs(dz) ? { x: Math.sign(dx) || 1, z: 0 } : { x: 0, z: Math.sign(dz) || 1 };
+      this.nudgeUntil = sim.time + 0.25;
+      this.free(actor, sim.time);
+    }
+  }
+
+  private free(actor: Actor, now: number): void {
+    this.freeAt = now;
+    clonePos(this.freePos, actor.pos);
+  }
+
   private watchProgress(ctx: Ctx): void {
     const { sim, actor, cmd, opts, out } = ctx;
     const now = sim.time;
@@ -861,8 +882,10 @@ class Follower implements PathFollower {
       hdistance(actor.pos, this.dest) < this.stop + 0.6 && Math.abs(actor.pos.y - this.dest.y) < 1.3);
     if (!out.moving || waiting || there) {
       this.bestAt = now;
+      this.free(actor, now);
       return;
     }
+    this.unpin(ctx);
     const left = this.remaining(actor);
     if (left < this.best - 0.25) {
       this.best = left;

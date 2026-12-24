@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { availableModes, MODE_DEFS } from '../src/app/modes';
 import { Session } from '../src/app/session';
 import { aimSlowFactor } from '../src/app/aim';
 import { DT } from '../src/config/game';
@@ -10,6 +11,7 @@ import { Sim } from '../src/sim/sim';
 import { eyePos } from '../src/sim/actor';
 import { chestPos } from '../src/sim/combat/hitbox';
 import { pitchFromDir, sub, yawFromDir } from '../src/core/math';
+import { placement } from '../src/ui/match-info';
 
 test('range session steps with a human command and reports no result', () => {
   const s = new Session({ mode: 'range', seed: 1, specialist: 'skiff', difficulty: 'normal', wakes: true, thirdParty: false, squads: 1, human: true });
@@ -47,4 +49,59 @@ test('round banner and score stay the player’s own while spectating an opponen
   assert.equal(hud.banner, 'Round lost');
   assert.match(hud.headline!, /0–1/);
   assert.deepEqual(hud.lines, []);
+});
+
+test('the skirmish wake record adds up over every round and is reported', () => {
+  const s = new Session({
+    mode: 'skirmish', seed: 3, specialist: 'skiff', difficulty: 'normal', wakes: true,
+    thirdParty: false, squads: 2, human: true,
+  });
+  /** Give this round some wake use, then let squad 0 take it. */
+  const winRound = (created: number, allied: number, enemy: number, missed: number): void => {
+    Object.assign(s.sim.metrics, { wakeCreated: created, wakeAlliedFollows: allied, wakeEnemyFollows: enemy, wakeMissedJumps: missed });
+    for (const a of s.sim.actors) if (a.squad === 1) a.life = 'out';
+    s.step(emptyCommand());
+    assert.ok(s.outcome, 'round decided');
+  };
+  winRound(3, 2, 1, 1);
+  while (s.outcome) s.step(emptyCommand()); // intermission, then a fresh sim
+  assert.equal(s.sim.metrics.wakeCreated, 0);
+  s.sim.metrics.wakeCreated = 1;
+  assert.deepEqual(s.wakeRecord(), { created: 4, alliedFollows: 2, enemyFollows: 1, missedJumps: 1 }, 'mid-round');
+  winRound(2, 1, 4, 2);
+  assert.ok(s.result, 'match over');
+  assert.deepEqual(s.wakeRecord(), { created: 5, alliedFollows: 3, enemyFollows: 5, missedJumps: 3 });
+  const stats = new Map(s.summary()!.stats.map((x) => [x.label, x.value]));
+  assert.equal(stats.get('Wakes'), '5');
+  assert.equal(stats.get('Allied follows'), '3');
+  assert.equal(stats.get('Enemy follows'), '5');
+  assert.equal(stats.get('Missed wake jumps'), '3');
+});
+
+test('trios is registered as one round on a single basin map', () => {
+  assert.ok(availableModes().includes('trios'));
+  const def = MODE_DEFS.trios!;
+  assert.equal(def.map(), def.map(), 'navigation is baked once per map object');
+  assert.deepEqual([def.roundsToWin, def.maxRounds], [1, 1]);
+});
+
+test('trios placements: squads that fall together share a place, and a draw between others is a defeat', () => {
+  const s = new Session({
+    mode: 'trios', seed: 5, specialist: 'skiff', difficulty: 'normal', wakes: true, thirdParty: false, squads: 4, human: true,
+  });
+  const fall = (squads: number[]): void => {
+    for (const a of s.sim.actors) if (squads.includes(a.squad)) a.life = 'out';
+    s.step(emptyCommand());
+  };
+  fall([0]);
+  assert.equal(s.result, null);
+  fall([1, 2, 3]);
+  assert.deepEqual(s.result, { winner: null, reason: 'Last squads fell together' });
+  assert.deepEqual([...s.placements()].sort(), [[0, 4], [1, 1], [2, 1], [3, 1]]);
+  const summary = s.summary()!;
+  assert.equal(summary.outcome, 'loss');
+  assert.equal(summary.title, 'Defeat');
+  assert.match(summary.subtitle, /^Placed 4 of 4/);
+  assert.deepEqual(placement(s.sim, 0), { place: 4, of: 4 });
+  assert.equal(s.summary(3)!.outcome, 'draw');
 });

@@ -9,6 +9,7 @@ import { addS, clone, distance, dot, flatForward, forwardFromAngles, hdir, hdist
 import { Flag } from '../../world/brush';
 import { eyePos } from '../actor';
 import { chestPos } from '../combat/hitbox';
+import { sightClear } from '../combat/vision';
 import type { Sim } from '../sim';
 import type { Actor } from '../types';
 import { GUST_LENGTH } from '../wake';
@@ -34,6 +35,16 @@ function flatGround(sim: Sim, x: number, fromY: number, z: number, drop = 3): Ve
   return vec(x, g.y, z);
 }
 
+/**
+ * A tow needs the rigger to see the ally (no wall or sight cloud between) and a clean run for
+ * the cable (glass and railings stop it although they can be seen through).
+ */
+export function towSight(sim: Sim, rigger: Actor, ally: Actor): boolean {
+  const eye = eyePos(rigger);
+  const chest = chestPos(ally);
+  return sightClear(sim, eye, chest) && sim.world.lineClear(eye, chest, Flag.Shot);
+}
+
 /** Where the view ray lands, or a point `fallback` meters ahead. */
 function aimPoint(sim: Sim, a: Actor, reach: number, fallback: number): { point: Vec3; normal: Vec3 | null } {
   const eye = eyePos(a);
@@ -54,7 +65,7 @@ function towPreview(sim: Sim, a: Actor): AbilityPreview {
     if (t.squad !== a.squad || t.id === a.id || t.life !== 'downed') continue;
     anyDowned = true;
     const c = chestPos(t);
-    if (distance(eye, c) > ABILITY.towRange || !sim.world.lineClear(eye, c, Flag.Shot)) continue;
+    if (distance(eye, c) > ABILITY.towRange || !towSight(sim, a, t)) continue;
     const angle = Math.acos(Math.min(1, dot(normalize(sub(c, eye)), dir)));
     if (angle < bestAngle) {
       bestAngle = angle;

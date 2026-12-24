@@ -17,6 +17,7 @@ import { Flag } from '../world/brush';
 import { createFollower } from './nav';
 import type { NavGraph, NavStats, PathFollower } from './nav';
 import type { KnownDevice } from './perception';
+import { pressFor } from './press';
 import { turned, walkable } from './tactics';
 
 export interface Travel {
@@ -110,12 +111,17 @@ export class Steering {
    * sprint and drop the bot short.
    */
   committed(me: Actor): boolean {
-    if (!this.dest) return false;
+    // Once arrived the follower is not stepped, so whatever is left of its route means nothing.
+    if (!this.dest || this.arrived(me, this.dest)) return false;
     const [next, after] = this.follower.path();
     if (!next) return false;
     if (next.action === 'jump') return hdistance(me.pos, next.pos) < 10;
     if (after?.action === 'jump') return hdistance(me.pos, next.pos) < 7;
     return next.action === 'mantle' && hdistance(me.pos, next.pos) < 2.5;
+  }
+
+  private arrived(me: Actor, dest: Vec3): boolean {
+    return hdistance(me.pos, dest) <= this.stop + 0.15 && Math.abs(me.pos.y - dest.y) < 1.7;
   }
 
   /** True when no progress has been made for a few seconds. */
@@ -125,7 +131,7 @@ export class Steering {
 
   travel(sim: Sim, me: Actor, cmd: Command, viewYaw: number, sprint: boolean, crouch: boolean): Travel {
     const dest = this.dest;
-    if (!dest || (hdistance(me.pos, dest) <= this.stop + 0.15 && Math.abs(me.pos.y - dest.y) < 1.7)) {
+    if (!dest || this.arrived(me, dest)) {
       this.stuck = 0;
       return ARRIVED;
     }
@@ -170,9 +176,8 @@ export class Steering {
       const at = sim.map.doors[door.id]!.center;
       if (hdistance(me.pos, at) > 1.8 || Math.abs(me.pos.y - at.y) > 1.5) continue;
       const to = hdir(me.pos, at);
-      if (to.x * d.x + to.z * d.z < 0.3 || me.heldButtons & Btn.Interact) continue;
-      cmd.held |= Btn.Interact;
-      cmd.pressed |= Btn.Interact;
+      if (to.x * d.x + to.z * d.z < 0.3) continue;
+      pressFor(sim, me, cmd, 'door', door.id);
     }
   }
 

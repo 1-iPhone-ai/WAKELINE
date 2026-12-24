@@ -61,6 +61,36 @@ export function currentTarget(sim: Sim, a: Actor): InteractCandidate | null {
   return list[a.interactCycle % list.length]!;
 }
 
+/** What each actor cycled to, and what was in reach at the time. */
+const cycled = new WeakMap<Actor, { choice: string; among: string }>();
+const idOf = (c: InteractCandidate): string => `${c.kind}:${c.targetId}`;
+const inReachKey = (list: readonly InteractCandidate[]): string => list.map(idOf).sort().join();
+
+/** The ping wheel's "Cycle target": move on to the next thing in reach. */
+export function cycleTarget(sim: Sim, a: Actor): void {
+  const list = candidates(sim, a);
+  if (list.length < 2) return;
+  a.interactCycle = (a.interactCycle + 1) % list.length;
+  cycled.set(a, { choice: idOf(list[a.interactCycle]!), among: inReachKey(list) });
+}
+
+/**
+ * A cycled choice lasts only while the same things stay in reach. After that the button goes back
+ * to the top one, so a teammate who goes down beside you is revived first.
+ */
+function trackCycle(sim: Sim, a: Actor): void {
+  const held = cycled.get(a);
+  if (!held) return;
+  const list = candidates(sim, a);
+  if (held.among === inReachKey(list)) {
+    // The choice is a thing, not a place in the list, which reorders as distances change.
+    a.interactCycle = list.findIndex((c) => idOf(c) === held.choice);
+    return;
+  }
+  cycled.delete(a);
+  a.interactCycle = 0;
+}
+
 export function cancelChannel(sim: Sim, a: Actor): void {
   const it = a.interaction;
   if (!it) return;
@@ -103,6 +133,7 @@ export function updateInteraction(sim: Sim, a: Actor, c: Command): void {
   a.interactLatch &= c.held;
   if (c.released & Btn.Interact) a.interactLatch &= ~Btn.Interact;
   if (c.released & Btn.Use) a.interactLatch &= ~Btn.Use;
+  trackCycle(sim, a);
   if (a.life !== 'alive') {
     cancelChannel(sim, a);
     return;
@@ -133,6 +164,9 @@ export function updateInteraction(sim: Sim, a: Actor, c: Command): void {
   if (target.duration <= 0) {
     a.interactLatch |= button;
     performInstant(sim, a, target);
+    // The choice is spent: the next press starts from the top again.
+    a.interactCycle = 0;
+    cycled.delete(a);
     return;
   }
   begin(sim, a, target, button);

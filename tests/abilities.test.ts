@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { CLOUD } from '../src/config/tuning';
 import { distance, hdistance, wrapAngle, yawFromDir } from '../src/core/math';
+import { predictLanding } from '../src/sim/abilities';
 import { Btn } from '../src/sim/commands';
 import { chestPos } from '../src/sim/combat/hitbox';
 import type { GameEvent } from '../src/sim/events';
@@ -97,6 +99,115 @@ test('tow needs line of sight, and stops if the rigger goes down', () => {
   assert.ok(distance(at, ally.pos) < 0.2, 'tow should stop when the rigger drops');
 });
 
+/** A rigger 10 m from a downed ally, looking at them. */
+function towSetup(rigger: number, ally: number) {
+  const sim = makeSim([
+    { squad: 0, specialist: 'spool', pos: { x: 0, y: 0.01, z: rigger } },
+    { squad: 0, specialist: 'skiff', pos: { x: 0, y: 0.01, z: ally } },
+  ]);
+  knockDown(sim, 1);
+  aimAt(sim.actor(0)!, chestPos(sim.actor(1)!));
+  return { sim, me: sim.actor(0)!, ally: sim.actor(1)! };
+}
+
+const cloud = (sim: Sim, z: number) =>
+  sim.clouds.push({ id: sim.id(), pos: { x: 0, y: 1, z }, radius: CLOUD.radius, born: sim.time, until: sim.time + CLOUD.duration });
+
+test('a sight cloud blocks a tow and breaks one already under way', () => {
+  const { sim, me, ally } = towSetup(20, 10);
+  cloud(sim, 15);
+  press(sim, 0, Btn.Tactical);
+  const refused = press(sim, 0, Btn.Fire);
+  assert.ok(refused.some((e) => e.t === 'abilityFail' && e.reason.includes('line of sight')));
+  assert.equal(me.ability.tacticalReadyAt, 0);
+
+  sim.clouds = [];
+  press(sim, 0, Btn.Fire);
+  collect(sim, seconds(0.2));
+  assert.ok(ally.move.forced, 'towing in clear air');
+  cloud(sim, 15);
+  collect(sim, seconds(1));
+  assert.equal(ally.move.forced, null);
+  assert.ok(ally.pos.z < 12.5, `dragged to z ${ally.pos.z}`);
+});
+
+test('glass stops a tow cable although it can be seen through', () => {
+  // The pull (7 m) ends short of the pane at z 30, so only the cable line can refuse it.
+  const { sim, me } = towSetup(39, 22);
+  press(sim, 0, Btn.Tactical);
+  const refused = press(sim, 0, Btn.Fire);
+  assert.ok(refused.some((e) => e.t === 'abilityFail' && e.reason.includes('line of sight')));
+  assert.equal(me.ability.tacticalReadyAt, 0);
+});
+
+test('a bank turn that cannot happen leaves the heal and the reload alone', () => {
+  const sim = makeSim([{ squad: 0, specialist: 'skiff' }]);
+  const me = sim.actor(0)!;
+  me.shield = 0;
+  press(sim, 0, Btn.Heal);
+  assert.ok(press(sim, 0, Btn.Tactical).some((e) => e.t === 'abilityFail' && e.reason === 'Needs momentum'));
+  assert.equal(me.heal?.kind, 'pack');
+  press(sim, 0, Btn.Heal); // Put the pack away.
+
+  me.weapons[0]!.ammo = 3;
+  press(sim, 0, Btn.Reload);
+  assert.ok(me.reload);
+  press(sim, 0, Btn.Tactical);
+  assert.ok(me.reload);
+});
+
+test('a bank turn that does happen still interrupts a heal', () => {
+  const sim = makeSim([{ squad: 0, specialist: 'skiff', pos: { x: 20, y: 0.01, z: 40 } }]);
+  const me = sim.actor(0)!;
+  me.shield = 0;
+  collect(sim, seconds(1), () => ({ move: [0, 1], held: Btn.Sprint }));
+  press(sim, 0, Btn.Heal);
+  assert.ok(me.heal);
+  me.yaw = Math.PI / 2;
+  press(sim, 0, Btn.Tactical);
+  assert.ok(me.ability.tacticalReadyAt > sim.time, 'turned');
+  assert.equal(me.heal, null);
+});
+
+/** Jump with what is held, then ride the arc down and report how far off the estimate was. */
+function jumpError(sim: Sim, me: Actor): number {
+  const estimate = predictLanding(sim, me);
+  assert.ok(estimate, 'an estimate before takeoff');
+  const sprint: Ctl = { move: [0, 1], held: Btn.Sprint };
+  collect(sim, 1, () => ({ ...sprint, held: Btn.Sprint | Btn.Jump }));
+  assert.equal(me.move.grounded, false);
+  for (let i = 0; i < seconds(2) && !me.move.grounded; i++) collect(sim, 1, () => sprint);
+  return hdistance(estimate, me.pos);
+}
+
+test('skiff sees where a fast jump will land while still lining it up', () => {
+  const sim = makeSim([{ squad: 0, specialist: 'skiff', pos: { x: 20, y: 0.01, z: 40 } }]);
+  const me = sim.actor(0)!;
+  assert.equal(predictLanding(sim, me), null, 'nothing to show when slow');
+  collect(sim, seconds(1.2), () => ({ move: [0, 1], held: Btn.Sprint }));
+  assert.ok(me.move.grounded);
+  me.move.recoverUntil = sim.time + 0.4;
+  assert.equal(predictLanding(sim, me), null, 'no jump to show while shaking off a fall');
+  me.move.recoverUntil = 0;
+  me.heal = { kind: 'cell', start: sim.time, end: sim.time + 2 };
+  assert.equal(predictLanding(sim, me), null, 'no fast jump while using a consumable');
+  me.heal = null;
+  const off = jumpError(sim, me);
+  assert.ok(off < 0.5, `estimate was ${off.toFixed(2)} m out`);
+});
+
+test('the landing estimate includes the push from a ride', () => {
+  const sim = makeSim([{ squad: 0, specialist: 'skiff', pos: { x: 20, y: 0.01, z: 40 } }]);
+  const me = sim.actor(0)!;
+  me.ability.ultimateReadyAt = 0;
+  press(sim, 0, Btn.Ultimate);
+  press(sim, 0, Btn.Fire);
+  collect(sim, seconds(1), () => ({ move: [0, 1], held: Btn.Sprint }));
+  assert.equal(me.move.boost?.source, 'gust');
+  const off = jumpError(sim, me);
+  assert.ok(off < 0.5, `estimate was ${off.toFixed(2)} m out`);
+});
+
 test('crosswind lane boosts a sprinting teammate', () => {
   const sim = makeSim([
     { squad: 0, specialist: 'skiff', pos: { x: 20, y: 0.01, z: 40 } },
@@ -139,6 +250,34 @@ test('dry dock restores shields after a quiet spell and stops when destroyed', (
   collect(sim, seconds(1));
   assert.equal(ally.shield, at);
   assert.equal(sim.devices.length, 0);
+});
+
+/** Shield a squadmate regains in a second, standing this far down the z axis from a repair spindle. */
+function repaired(spindle: [number, number], allyZ: number, sightCloudZ?: number): number {
+  const [x, z] = spindle;
+  const sim = makeSim([
+    { squad: 0, specialist: 'spool', pos: { x: -20, y: 0.01, z: 40 } },
+    { squad: 0, specialist: 'skiff', pos: { x, y: 0.01, z: allyZ } },
+  ]);
+  sim.devices.push({
+    id: sim.id(), kind: 'spindle', owner: 0, squad: 0, pos: { x, y: 0.51, z }, end: null, dir: null, hp: 60,
+    born: sim.time, until: sim.time + 30, footprints: [],
+  });
+  if (sightCloudZ !== undefined) {
+    cloud(sim, sightCloudZ);
+    sim.clouds[0]!.pos.x = x;
+  }
+  const ally = sim.actor(1)!;
+  ally.shield = 0;
+  run(sim, seconds(1));
+  return ally.shield;
+}
+
+test('dry dock repairs only the squadmates its spindle can see', () => {
+  assert.ok(repaired([20, 40], 36) > 7, 'clear air');
+  assert.equal(repaired([20, 40], 36, 38), 0, 'a sight cloud between them');
+  assert.equal(repaired([30, -3], -7), 0, 'a wall between them');
+  assert.ok(repaired([0, 32], 28) > 7, 'a glass pane between them');
 });
 
 /** Gauge places a filament across the 6 m gap between two ledges. */

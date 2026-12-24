@@ -1,16 +1,34 @@
-/** Full map: north-up, with areas, your squad, squad marks and the safe circle. */
-import type { UiFrame } from '../../app/contracts';
+/**
+ * Full map: north-up, with areas, your squad, squad marks and the safe circle. In Trios also the
+ * launch rail, stations, your squad's flight logs and, during the drop, a cursor to mark a landing
+ * with the mouse, the arrows or the left stick.
+ */
+import type { UiFrame, UiIntent } from '../../app/contracts';
 import { squadStyle } from '../../config/teams';
+import { clamp, hdistance } from '../../core/math';
 import type { Sim } from '../../sim/sim';
 import type { Actor, PingMarkKind } from '../../sim/types';
-import { h, setClass, setText } from '../dom';
-import { codeLabel, fillKeycap, isPad } from '../glyphs';
-import { MapImageCache } from '../mapdraw';
-import type { MapImage } from '../mapdraw';
+import { clock, h, setClass, setText } from '../dom';
+import { codeLabel, fillKeycap, isPad, keycap } from '../glyphs';
+import { fitMap, MapImageCache } from '../mapdraw';
+import type { MapFit, MapImage } from '../mapdraw';
+import { signalledCalls, squadLogs, squadsAlive, zoneLine, zoneStatus } from '../match-info';
 import { button } from '../widgets';
 import type { ScreenView, UiContext } from './types';
 
 const PING_COLORS: Partial<Record<PingMarkKind, string>> = { enemy: '#ff6a3d', danger: '#ff4d4d', item: '#ffd23f' };
+const STATION = '#ffb83d';
+const LOG = '#ff8a2a';
+/** A full stick push crosses the map in about this many seconds. */
+const CURSOR_CROSSING = 2.4;
+/** Meters per arrow or D-pad press. */
+const CURSOR_STEP = 8;
+const STEPS: Partial<Record<UiIntent, [number, number]>> = { navUp: [0, -1], navDown: [0, 1], navLeft: [-1, 0], navRight: [1, 0] };
+
+interface Point {
+  x: number;
+  z: number;
+}
 
 const images = new MapImageCache();
 
@@ -28,10 +46,15 @@ function setFont(g: CanvasRenderingContext2D, size: number): void {
   g.font = `600 ${size}px "Bahnschrift SemiCondensed", "Roboto Condensed", "Arial Narrow", system-ui, sans-serif`;
 }
 
-function label(g: CanvasRenderingContext2D, text: string, x: number, y: number, size: number, color: string): void {
+function label(g: CanvasRenderingContext2D, text: string, x: number, y: number, size: number, color: string, plate = false): void {
   setFont(g, size);
   const half = g.measureText(text).width / 2;
   taken.push(x - half, y - size / 2, x + half, y + size / 2);
+  if (plate) {
+    // Something that moves over other names needs its own ground to stay readable.
+    g.fillStyle = 'rgba(5,9,16,.92)';
+    g.fillRect(x - half - size / 2, y - size * 0.8, half * 2 + size, size * 1.6);
+  }
   g.textAlign = 'center';
   g.textBaseline = 'middle';
   g.lineWidth = Math.max(3, size / 4);
@@ -61,13 +84,113 @@ function arrow(g: CanvasRenderingContext2D, x: number, y: number, yaw: number, s
   g.restore();
 }
 
-export function drawFullMap(g: CanvasRenderingContext2D, image: MapImage, sim: Sim, me: Actor, w: number, h_: number, scale: number): void {
+/** The moving drop line, with chevrons pointing the way it travels. */
+function drawRail(g: CanvasRenderingContext2D, fit: MapFit, sim: Sim, scale: number): void {
+  const rail = sim.rail;
+  if (!rail) return;
+  const ax = fit.px(rail.a.x);
+  const ay = fit.pz(rail.a.z);
+  const bx = fit.px(rail.b.x);
+  const by = fit.pz(rail.b.z);
+  g.beginPath();
+  g.moveTo(ax, ay);
+  g.lineTo(bx, by);
+  g.strokeStyle = 'rgba(5,9,16,.7)';
+  g.lineWidth = 5 * scale;
+  g.stroke();
+  g.setLineDash([10 * scale, 7 * scale]);
+  g.strokeStyle = '#8ff6ff';
+  g.lineWidth = 2.5 * scale;
+  g.stroke();
+  g.setLineDash([]);
+  const length = Math.hypot(bx - ax, by - ay);
+  const angle = Math.atan2(by - ay, bx - ax);
+  for (let at = 26 * scale; at < length; at += 52 * scale) {
+    g.save();
+    g.translate(ax + Math.cos(angle) * at, ay + Math.sin(angle) * at);
+    g.rotate(angle);
+    g.beginPath();
+    g.moveTo(-4 * scale, -6 * scale);
+    g.lineTo(3 * scale, 0);
+    g.lineTo(-4 * scale, 6 * scale);
+    g.strokeStyle = '#e9fffb';
+    g.lineWidth = 2.5 * scale;
+    g.stroke();
+    g.restore();
+  }
+}
+
+/** A mast with signal arcs; a ring while somebody is calling a teammate back there. */
+function drawStation(g: CanvasRenderingContext2D, x: number, y: number, s: number, active: boolean): void {
+  g.save();
+  g.translate(x, y);
+  g.lineCap = 'round';
+  for (const [color, width] of [['rgba(5,9,16,.85)', s * 0.55], [STATION, s * 0.24]] as const) {
+    g.strokeStyle = color;
+    g.lineWidth = width;
+    g.beginPath();
+    g.moveTo(0, -s * 0.3);
+    g.lineTo(0, s * 0.9);
+    g.moveTo(-s * 0.55, s * 0.9);
+    g.lineTo(s * 0.55, s * 0.9);
+    g.stroke();
+    g.beginPath();
+    g.arc(0, -s * 0.45, s * 0.75, -0.75, 0.75);
+    g.stroke();
+    g.beginPath();
+    g.arc(0, -s * 0.45, s * 0.75, Math.PI - 0.75, Math.PI + 0.75);
+    g.stroke();
+  }
+  g.beginPath();
+  g.arc(0, -s * 0.45, s * 0.3, 0, Math.PI * 2);
+  g.fillStyle = STATION;
+  g.fill();
+  if (active) {
+    g.beginPath();
+    g.arc(0, 0, s * 2, 0, Math.PI * 2);
+    g.setLineDash([s * 0.6, s * 0.4]);
+    g.strokeStyle = STATION;
+    g.lineWidth = s * 0.3;
+    g.stroke();
+    g.setLineDash([]);
+  }
+  g.restore();
+}
+
+function diamond(g: CanvasRenderingContext2D, x: number, y: number, r: number, fill: string): void {
+  g.beginPath();
+  g.moveTo(x, y - r);
+  g.lineTo(x + r, y);
+  g.lineTo(x, y + r);
+  g.lineTo(x - r, y);
+  g.closePath();
+  g.strokeStyle = 'rgba(5,9,16,.9)';
+  g.lineWidth = r * 0.45;
+  g.stroke();
+  g.fillStyle = fill;
+  g.fill();
+}
+
+function drawCursor(g: CanvasRenderingContext2D, x: number, y: number, scale: number): void {
+  const r = 9 * scale;
+  g.beginPath();
+  g.arc(x, y, r, 0, Math.PI * 2);
+  for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+    g.moveTo(x + dx * r * 0.6, y + dy * r * 0.6);
+    g.lineTo(x + dx * r * 1.8, y + dy * r * 1.8);
+  }
+  g.strokeStyle = 'rgba(5,9,16,.85)';
+  g.lineWidth = 4.5 * scale;
+  g.stroke();
+  g.strokeStyle = '#ffffff';
+  g.lineWidth = 2 * scale;
+  g.stroke();
+}
+
+export function drawFullMap(g: CanvasRenderingContext2D, image: MapImage, sim: Sim, me: Actor, w: number, h_: number, scale: number, cursor: Point | null = null): void {
   g.clearRect(0, 0, w, h_);
-  const k = Math.min(w / image.width, h_ / image.depth);
-  const ox = (w - image.width * k) / 2;
-  const oy = (h_ - image.depth * k) / 2;
-  const px = (x: number) => ox + (x - image.minX) * k;
-  const pz = (z: number) => oy + (z - image.minZ) * k;
+  const fit = fitMap(image, w, h_);
+  const { k, ox, oy, px, pz } = fit;
   g.drawImage(image.canvas, ox, oy, image.width * k, image.depth * k);
 
   const zone = sim.zone;
@@ -94,8 +217,30 @@ export function drawFullMap(g: CanvasRenderingContext2D, image: MapImage, sim: S
     }
   }
 
+  // Which way to travel: from you to the nearest edge of the next circle.
+  if (zone?.active && me.life !== 'out' && !me.dive) {
+    const out = hdistance(me.pos, { x: zone.next.x, y: me.pos.y, z: zone.next.z }) - zone.next.r;
+    if (out > 2) {
+      const t = out / (out + zone.next.r);
+      g.beginPath();
+      g.moveTo(px(me.pos.x), pz(me.pos.z));
+      g.lineTo(px(me.pos.x + (zone.next.x - me.pos.x) * t), pz(me.pos.z + (zone.next.z - me.pos.z) * t));
+      g.setLineDash([4 * scale, 5 * scale]);
+      g.strokeStyle = '#f2a93b';
+      g.lineWidth = 2 * scale;
+      g.stroke();
+      g.setLineDash([]);
+    }
+  }
+
+  drawRail(g, fit, sim, scale);
+  const calling = new Set(signalledCalls(sim, me).map((c) => c.station!.id));
+  const logs = squadLogs(sim, me.squad);
+
   taken.length = 0;
   // Squad positions and marks come first: place names give way to them, never the other way.
+  for (const st of sim.map.stations) taken.push(px(st.pos.x) - 9 * scale, pz(st.pos.z) - 10 * scale, px(st.pos.x) + 9 * scale, pz(st.pos.z) + 9 * scale);
+  for (const l of logs) taken.push(px(l.pos.x) - 34 * scale, pz(l.pos.z) - 8 * scale, px(l.pos.x) + 34 * scale, pz(l.pos.z) + 22 * scale);
   for (const a of sim.actors) {
     if (a.squad !== me.squad || a.life === 'out') continue;
     const x = px(a.pos.x);
@@ -109,6 +254,8 @@ export function drawFullMap(g: CanvasRenderingContext2D, image: MapImage, sim: S
   for (const area of sim.map.areas) label(g, area.name.toUpperCase(), px(area.center.x), pz(area.center.z), 13 * scale, 'rgba(242,236,224,.86)');
   const size = 11 * scale;
   for (const mk of sim.map.markers) {
+    // A sign that only repeats a district's name adds nothing here.
+    if (sim.map.areas.some((a) => a.name === mk.text)) continue;
     const x = px(mk.pos.x);
     const y = pz(mk.pos.z);
     g.fillStyle = mk.color ?? '#f2a93b';
@@ -147,6 +294,21 @@ export function drawFullMap(g: CanvasRenderingContext2D, image: MapImage, sim: S
     g.stroke();
   }
 
+  for (const st of sim.map.stations) drawStation(g, px(st.pos.x), pz(st.pos.z), 8 * scale, calling.has(st.id));
+  for (const l of logs) {
+    const x = px(l.pos.x);
+    // A carried log rides just above its carrier's arrow.
+    const y = pz(l.pos.z) - (l.holder ? 13 * scale : 0);
+    diamond(g, x, y, 7 * scale, LOG);
+    const who = l.owner?.name ?? 'Log';
+    label(g, l.holder ? `${who} · carried` : `${who} · ${clock(l.left)}`, x, l.holder ? y - 13 * scale : y + 15 * scale, 11 * scale, '#ffd0a0');
+  }
+  const target = me.dive?.target;
+  if (target) {
+    diamond(g, px(target.x), pz(target.z), 8 * scale, '#38e0c0');
+    label(g, 'LANDING', px(target.x), pz(target.z) + 17 * scale, 11 * scale, '#8ff6e2');
+  }
+
   const style = squadStyle(me.squad, me.squad);
   for (const a of sim.actors) {
     if (a.squad !== me.squad || a.life === 'out') continue;
@@ -162,6 +324,12 @@ export function drawFullMap(g: CanvasRenderingContext2D, image: MapImage, sim: S
   }
 
   label(g, 'N', ox + 16 * scale, oy + 16 * scale, 16 * scale, '#f2ece0');
+  if (cursor) {
+    const x = px(cursor.x);
+    const y = pz(cursor.z);
+    drawCursor(g, x, y, scale);
+    label(g, `${Math.round(Math.hypot(cursor.x - me.pos.x, cursor.z - me.pos.z))} m`, x, y - 24 * scale, 12 * scale, '#f2ece0', true);
+  }
 }
 
 export function mapScreen(ctx: UiContext): ScreenView {
@@ -174,21 +342,103 @@ export function mapScreen(ctx: UiContext): ScreenView {
   head.dataset.navrow = '';
   const warning = h('p', 'wl-map-warning wl-off', 'Under fire!');
   warning.setAttribute('role', 'alert');
+  const key = (cls: string, text: string) => h('span', cls, text);
+  const railKey = key('wl-legend-rail', 'Launch rail');
+  const stationKey = key('wl-legend-station', 'Station');
+  const logKey = key('wl-legend-log', 'Flight log');
   const legend = h(
     'div',
     'wl-map-legend',
-    h('span', 'wl-legend-you', 'You'),
-    h('span', 'wl-legend-squad', 'Squad'),
-    h('span', 'wl-legend-zone', 'Safe circle'),
-    h('span', 'wl-legend-next', 'Next circle'),
+    key('wl-legend-you', 'You'),
+    key('wl-legend-squad', 'Squad'),
+    key('wl-legend-zone', 'Safe circle'),
+    key('wl-legend-next', 'Next circle'),
+    railKey,
+    stationKey,
+    logKey,
   );
-  const frameEl = h('div', 'wl-card wl-map-frame', head, canvas, legend, warning);
+  const hint = h('p', 'wl-map-hint wl-off');
+  const frameEl = h('div', 'wl-card wl-map-frame', head, canvas, legend, hint, warning);
   const el = h('section', 'wl-screen wl-dim wl-mapview', h('div', 'wl-screen-center', frameEl));
   el.setAttribute('aria-label', 'Map');
 
   let lastDraw = 0;
+  let lastMove = performance.now();
   let cssW = 0;
   let cssH = 0;
+  let fit: MapFit | null = null;
+  let cursor: Point | null = null;
+  let hintFor = '';
+
+  /** The player, while on the rail or diving: only then can a landing be marked. */
+  const dropping = (): { sim: Sim; me: Actor } | null => {
+    const frame = ctx.frame();
+    const sim = frame?.sim;
+    const me = sim && frame.view && !frame.view.spectating ? sim.actor(frame.view.actorId) : undefined;
+    return sim && me?.dive && me.life === 'alive' ? { sim, me } : null;
+  };
+  const inside = (sim: Sim, x: number, z: number): Point => {
+    const { min, max } = sim.map.bounds;
+    return { x: clamp(x, min.x, max.x), z: clamp(z, min.z, max.z) };
+  };
+  const mark = (x: number, z: number) => {
+    const d = dropping();
+    if (!d) return;
+    cursor = inside(d.sim, x, z);
+    ctx.deps.app.act({ type: 'markLanding', x: cursor.x, z: cursor.z });
+    lastDraw = 0;
+  };
+  const worldAt = (e: MouseEvent): Point | null => {
+    const r = canvas.getBoundingClientRect();
+    if (!fit || !cssW || !r.width) return null;
+    return { x: fit.worldX((e.clientX - r.left) * (cssW / r.width)), z: fit.worldZ((e.clientY - r.top) * (cssH / r.height)) };
+  };
+  canvas.addEventListener('pointermove', (e) => {
+    const d = dropping();
+    const p = d && worldAt(e);
+    if (p) cursor = inside(d.sim, p.x, p.z);
+  });
+  canvas.addEventListener('click', (e) => {
+    const p = worldAt(e);
+    if (p) mark(p.x, p.z);
+  });
+
+  const showHint = (marking: boolean, marked: boolean) => {
+    const device = ctx.glyphs.device;
+    const tag = marking ? `${device}:${marked}` : '';
+    if (tag === hintFor) return;
+    hintFor = tag;
+    hint.textContent = '';
+    setClass(hint, 'wl-off', !marking);
+    if (!marking) return;
+    if (marked) hint.append(h('b', 'wl-map-marked', 'Landing marked.'));
+    const k = (label: string) => keycap(label, device);
+    if (isPad(device)) hint.append(k('L stick'), k('D-pad'), ' move  ', k(codeLabel('B0', device)), ' mark your landing  ', k(codeLabel('B1', device)), ' close');
+    else hint.append('Click the map, or move with ', k('↑'), k('↓'), k('←'), k('→'), ' and press ', k('Enter'), ' to mark your landing');
+  };
+
+  /** Keep the cursor alive during the drop and let the left stick steer it. */
+  const steer = () => {
+    const now = performance.now();
+    const dt = Math.min(0.05, (now - lastMove) / 1000);
+    lastMove = now;
+    const d = dropping();
+    setClass(el, 'wl-marking', !!d);
+    showHint(!!d, !!d?.me.dive?.target);
+    if (!d) {
+      cursor = null;
+      return;
+    }
+    const from = d.me.dive!.target ?? d.me.pos;
+    cursor ??= inside(d.sim, from.x, from.z);
+    const stick = ctx.deps.input.menuStick();
+    const push = Math.min(1, Math.hypot(stick.x, stick.y));
+    if (push <= 0.02) return;
+    // The stick's own deflection squares the response: fine near the centre, fast at the rim.
+    const speed = ((d.sim.map.bounds.max.x - d.sim.map.bounds.min.x) / CURSOR_CROSSING) * push;
+    cursor = inside(d.sim, cursor.x + stick.x * speed * dt, cursor.z + stick.y * speed * dt);
+  };
+
   const update = (frame: UiFrame) => {
     // On a controller the map button doubles as menu navigation, so Back closes.
     const device = ctx.glyphs.device;
@@ -196,17 +446,25 @@ export function mapScreen(ctx: UiContext): ScreenView {
     const sim = frame.sim;
     const me = sim && frame.view ? sim.actor(frame.view.actorId) : undefined;
     if (!sim || !me) return;
+    steer();
     setText(title, sim.map.name);
-    const squads = new Set<number>();
-    for (const a of sim.actors) if (a.life !== 'out') squads.add(a.squad);
-    const left = frame.hud?.squadsLeft ?? squads.size;
-    setText(sub, sim.rules.id === 'range' ? 'Training course' : `${left} ${left === 1 ? 'squad' : 'squads'} left`);
+    const left = frame.hud?.squadsLeft ?? squadsAlive(sim);
+    const zone = zoneStatus(sim.zone, sim.time);
+    const squads = `${left} ${left === 1 ? 'squad' : 'squads'} left`;
+    // Before the first circle is announced, Trios still has a time to plan around.
+    const first = !zone && sim.rules.id === 'trios' ? frame.hud?.timer : undefined;
+    const front = zone ? zoneLine(zone) : first !== undefined ? `Salt front closes in ${clock(first)}` : '';
+    setText(sub, sim.rules.id === 'range' ? 'Training course' : front ? `${squads} · ${front}` : squads);
     setClass(warning, 'wl-off', sim.time - me.lastHurtAt > 1.2);
     const now = performance.now();
-    if (now - lastDraw < 90) return;
+    // Smooth while a cursor moves, light otherwise.
+    if (now - lastDraw < (cursor ? 25 : 90)) return;
     lastDraw = now;
     const settings = ctx.deps.store.settings;
-    setClass(legend, 'wl-no-zone', !sim.zone?.active);
+    setClass(legend, 'wl-no-zone', !zone);
+    setClass(railKey, 'wl-off', !sim.rail);
+    setClass(stationKey, 'wl-off', !sim.map.stations.length);
+    setClass(logKey, 'wl-off', !sim.logs.some((l) => l.squad === me.squad));
     const image = images.get(sim.map, 8, settings.access.highContrast);
     const aspect = image.width / Math.max(1, image.depth);
     const maxW = Math.max(320, window.innerWidth * 0.66);
@@ -225,7 +483,8 @@ export function mapScreen(ctx: UiContext): ScreenView {
     const g = canvas.getContext('2d');
     if (!g) return;
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    drawFullMap(g, image, sim, me, cssW, cssH, settings.access.uiScale);
+    fit = fitMap(image, cssW, cssH);
+    drawFullMap(g, image, sim, me, cssW, cssH, settings.access.uiScale, cursor);
   };
   const initialFrame = ctx.frame();
   if (initialFrame) queueMicrotask(() => update(initialFrame));
@@ -243,7 +502,20 @@ export function mapScreen(ctx: UiContext): ScreenView {
         ctx.show('inventory');
         return true;
       }
-      return false;
+      const d = dropping();
+      if (!d) return false;
+      const at = cursor ?? inside(d.sim, d.me.pos.x, d.me.pos.z);
+      if (i === 'confirm') {
+        mark(at.x, at.z);
+        return true;
+      }
+      const step = STEPS[i];
+      if (!step) return false;
+      // A pushed stick already moves the cursor smoothly; its navigation repeats are dropped.
+      const stick = ctx.deps.input.menuStick();
+      if (Math.hypot(stick.x, stick.y) < 0.3) cursor = inside(d.sim, at.x + step[0] * CURSOR_STEP, at.z + step[1] * CURSOR_STEP);
+      lastDraw = 0;
+      return true;
     },
   };
 }

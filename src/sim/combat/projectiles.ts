@@ -6,6 +6,7 @@ import { addS, clone, distance, normalize, sub, vec } from '../../core/math';
 import { Flag } from '../../world/brush';
 import type { Sim } from '../sim';
 import type { Actor, Device, Projectile } from '../types';
+import type { RoundDamage } from './damage';
 import { rayActor, raySphere } from './hitbox';
 
 export function falloff(def: WeaponDef, dist: number): number {
@@ -31,7 +32,7 @@ function stepProjectile(sim: Sim, p: Projectile): boolean {
   for (const a of sim.actors) {
     if (a.id === p.owner || a.life === 'out') continue;
     if (a.squad === p.squad && !sim.options.friendlyFire) continue;
-    const h = rayActor(from, dir, reach, a);
+    const h = rayActor(from, dir, reach, a, sim.world);
     if (h && h.t <= reach) {
       reach = h.t;
       victim = a;
@@ -65,7 +66,8 @@ function stepProjectile(sim: Sim, p: Projectile): boolean {
       owner.stats.hits++;
       if (part === 'head') owner.stats.headshots++;
     }
-    sim.damage({ victim: victim.id, attacker: p.owner, amount, source: p.weapon, part, pos: point, from: owner ? clone(owner.pos) : from });
+    const round: RoundDamage = { victim: victim.id, attacker: p.owner, amount, source: p.weapon, part, pos: point, from: owner ? clone(owner.pos) : from, shotId: p.shotId };
+    sim.damage(round);
     sim.emit({ t: 'impact', pos: point, normal: vec(-dir.x, -dir.y, -dir.z), mat: 'body' });
     return false;
   }

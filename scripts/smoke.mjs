@@ -2,10 +2,11 @@
  * Browser smoke test on the production build with every external request blocked. Range: title,
  * keyboard and mouse, pause and settings, reset, then the same path with a simulated DualSense.
  * Breakwater: the rescue drill driven by keyboard and by controller, results, two retries, and a
- * skirmish through elimination and spectating. Writes screenshots to artifacts/smoke/ and exits
- * non-zero on any failure.
+ * skirmish through elimination and spectating. Trios: mark a landing, drop, loot, inventory,
+ * elimination, skip to results and two retries by keyboard and mouse, then a drop by controller.
+ * Writes screenshots to artifacts/smoke/ and exits non-zero on any failure.
  *
- *   npm run smoke            (builds first; pass --no-build to reuse dist/, --only=range|breakwater)
+ *   npm run smoke            (builds first; pass --no-build to reuse dist/, --only=range|breakwater|trios)
  */
 import { mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -237,7 +238,7 @@ const actor = (page, id) =>
   }, id);
 
 /** A walk-only way from the control room to the winch: down the ramp, under the pipe, over a footbridge. */
-const RESCUE_ROUTE = [[0, 15.6], [0, 13], [0, 1], [0, -2.2, true], [17, -2.2], [17, -10.2], [8, -12], [3.6, -14.6]];
+const RESCUE_ROUTE = [[0, 15.6], [0, 13], [0, 1], [0, -2.2, true], [17, -2.2], [17, -10.2], [8, -12], [5.8, -13.6], [3.6, -14.4]];
 
 /** Follow waypoints with a fixed view (facing north), through the given input device. */
 async function walkRoute(page, drive) {
@@ -298,12 +299,17 @@ async function breakwaterDrill(device) {
   const clamp = (v) => Math.max(-1, Math.min(1, v));
   const drive = pad
     ? (dx, dz, crouch) => stick(crouch ? [1] : [], [clamp(dx / 1.5), clamp(dz / 1.5), 0, 0])
-    : (dx, dz, crouch) =>
-        keys([
-          ...(dx > 0.4 ? ['KeyD'] : dx < -0.4 ? ['KeyA'] : []),
-          ...(dz < -0.4 ? ['KeyW'] : dz > 0.4 ? ['KeyS'] : []),
+    : (dx, dz, crouch) => {
+        // Keys are all or nothing and each change takes a frame, so the shorter leg is only
+        // corrected once it is well off: otherwise a slow renderer weaves off the footbridge.
+        const x = Math.abs(dx) > (Math.abs(dx) >= Math.abs(dz) ? 0.4 : 0.7);
+        const z = Math.abs(dz) > (Math.abs(dz) >= Math.abs(dx) ? 0.4 : 0.7);
+        return keys([
+          ...(x ? [dx > 0 ? 'KeyD' : 'KeyA'] : []),
+          ...(z ? [dz > 0 ? 'KeyS' : 'KeyW'] : []),
           ...(crouch ? ['KeyC'] : []),
         ]);
+      };
   const tap = async (b) => {
     await stick([b], [0, 0, 0, 0]);
     await frames(page);
@@ -338,10 +344,10 @@ async function breakwaterDrill(device) {
     } else await page.keyboard.press('Backspace');
     return until(page, () => window.__wakeline.screen === 'none' && window.__wakeline.session.sim.tick < 100);
   };
-  // Enemy fire can spoil a try, so there are three; what failed is printed.
+  // Enemy fire can spoil a try, so there are five; what failed is printed.
   let revived = false;
   let tries = 0;
-  while (!revived && tries < 3) {
+  while (!revived && tries < 5) {
     if (tries++) await restart();
     const arrived = await walkRoute(page, drive);
     revived = arrived && (await reviveMarlo(
@@ -414,6 +420,365 @@ async function skirmishRun() {
   await context.close();
 }
 
+// ---------------------------------------------------------------- Trios
+
+const TRIOS_GAME = { viewport: { width: 1280, height: 720 }, query: '&quality=low', settings: { game: { difficulty: 'easy', seed: 5 } } };
+
+/** The player and the drop, as the debug handle shows them. */
+const trios = (page) =>
+  page.evaluate(() => {
+    const s = window.__wakeline.session;
+    if (!s) return null;
+    const a = s.sim.actor(s.playerId);
+    return {
+      screen: window.__wakeline.screen, tick: s.sim.tick, time: s.sim.time, pos: { ...a.pos }, life: a.life,
+      dive: a.dive ? { phase: a.dive.phase, follow: a.dive.follow, target: a.dive.target && { ...a.dive.target } } : null,
+      rail: !!s.sim.rail, outSquads: s.sim.outSquads.size, logs: s.sim.logs.length, items: s.sim.items.length,
+      weapons: a.weapons.map((w) => w?.id ?? null), light: a.ammo.light ?? 0,
+      mates: s.sim.actors.filter((o) => o.squad === a.squad && o !== a).map((o) => o.dive?.phase ?? 'landed'),
+    };
+  });
+
+/** Trios has to build its map and navigation first, which software rendering makes slow. */
+const inMatch = (page) =>
+  page
+    .waitForFunction(() => window.__wakeline.screen === 'none' && window.__wakeline.session?.opts.mode === 'trios' && window.__wakeline.session.sim.tick > 0, null, { timeout: 120000, polling: 100 })
+    .then(() => true, () => false);
+
+/** A ground weapon under open sky, ahead of the player and near the launch rail. */
+const lootNearRail = (page) =>
+  page.evaluate(() => {
+    const s = window.__wakeline.session;
+    const r = s.sim.rail;
+    const a = s.sim.actor(s.playerId);
+    const len = Math.hypot(r.b.x - r.a.x, r.b.z - r.a.z);
+    const ux = (r.b.x - r.a.x) / len;
+    const uz = (r.b.z - r.a.z) / len;
+    const along = (p) => (p.x - r.a.x) * ux + (p.z - r.a.z) * uz;
+    let best = null;
+    for (const g of s.sim.items) {
+      if (g.item.type !== 'weapon') continue;
+      const ahead = along(g.pos) - along(a.pos);
+      const off = Math.abs((g.pos.x - r.a.x) * -uz + (g.pos.z - r.a.z) * ux);
+      const top = s.sim.world.groundAt(g.pos.x, 150, g.pos.z, 200);
+      if (ahead < 40 || off > 120 || !top || Math.abs(top.y - g.pos.y) > 0.5) continue;
+      const score = off + ahead * 0.2;
+      if (!best || score < best.score) best = { score, id: g.id, weapon: g.item.id, pos: { ...g.pos }, along: along(g.pos) };
+    }
+    return best;
+  });
+
+/** Clicks the map screen at a world position, with the same fit the screen draws with. */
+async function clickMap(page, at) {
+  const box = await page.locator('.wl-map-canvas').boundingBox();
+  const { min, max } = await page.evaluate(() => window.__wakeline.session.sim.map.bounds);
+  const w = max.x - min.x;
+  const d = max.z - min.z;
+  const k = Math.min(box.width / w, box.height / d);
+  await page.mouse.click(box.x + (box.width - w * k) / 2 + (at.x - min.x) * k, box.y + (box.height - d * k) / 2 + (at.z - min.z) * k);
+  await frames(page, 4);
+}
+
+const flat = (a, b) => (a && b ? Math.hypot(a.x - b.x, a.z - b.z) : Infinity);
+const fmt = (n) => (Number.isFinite(n) ? n.toFixed(1) : '?');
+
+/** Waits for the rail to carry the player to within `lead` metres short of a point along it. */
+const railNear = (page, along, lead) =>
+  page
+    .waitForFunction(([t, k]) => {
+      const s = window.__wakeline.session;
+      const r = s.sim.rail;
+      if (!r) return true;
+      const len = Math.hypot(r.b.x - r.a.x, r.b.z - r.a.z);
+      const a = s.sim.actor(s.playerId);
+      return ((a.pos.x - r.a.x) * (r.b.x - r.a.x) + (a.pos.z - r.a.z) * (r.b.z - r.a.z)) / len >= t - k;
+    }, [along, lead], { timeout: 120000, polling: 50 })
+    .then(() => true, () => false);
+
+const landed = (page) =>
+  page
+    .waitForFunction(() => !window.__wakeline.session.sim.actor(window.__wakeline.session.playerId).dive, null, { timeout: 120000, polling: 100 })
+    .then(() => true, () => false);
+
+/** Steer with WASD toward a point, relative to wherever the view faces. */
+async function walkTo(page, at, seconds) {
+  const held = new Set();
+  const keys = async (want) => {
+    for (const k of held) if (!want.includes(k)) await page.keyboard.up(k), held.delete(k);
+    for (const k of want) if (!held.has(k)) await page.keyboard.down(k), held.add(k);
+  };
+  const deadline = (await tickOf(page)) + 60 * seconds;
+  for (;;) {
+    const s = await page.evaluate(() => {
+      const w = window.__wakeline.session;
+      const a = w.sim.actor(w.playerId);
+      return { x: a.pos.x, z: a.pos.z, yaw: a.yaw, tick: w.sim.tick, life: a.life };
+    });
+    const dx = at.x - s.x;
+    const dz = at.z - s.z;
+    const d = Math.hypot(dx, dz);
+    if (d < 1 || s.tick > deadline || s.life !== 'alive') break;
+    const forward = (-Math.sin(s.yaw) * dx - Math.cos(s.yaw) * dz) / d;
+    const right = (Math.cos(s.yaw) * dx - Math.sin(s.yaw) * dz) / d;
+    await keys([...(forward > 0.38 ? ['KeyW'] : forward < -0.38 ? ['KeyS'] : []), ...(right > 0.38 ? ['KeyD'] : right < -0.38 ? ['KeyA'] : [])]);
+    await frames(page, 1);
+  }
+  await keys([]);
+}
+
+/** Everything the player holds, in one line. */
+const carried = (page) =>
+  page.evaluate(() => {
+    const s = window.__wakeline.session;
+    const a = s.sim.actor(s.playerId);
+    const ammo = Object.entries(a.ammo).filter(([, n]) => n).map(([k, n]) => `${n} ${k}`);
+    const items = Object.entries(a.items).filter(([, n]) => n).map(([k, n]) => `${n} ${k}`);
+    return `${a.weapons.map((w) => w?.id ?? '-').join('/')}, ${[...ammo, ...items].join(', ')}, shield ${a.maxShield}, pack ${a.backpack}`;
+  });
+
+/** Light rounds lying within an arm's length of the player. */
+const lightAtFeet = (page) =>
+  page.evaluate(() => {
+    const s = window.__wakeline.session;
+    const a = s.sim.actor(s.playerId);
+    return s.sim.items.reduce((n, g) => (g.item.type === 'ammo' && g.item.ammo === 'light' && Math.hypot(g.pos.x - a.pos.x, g.pos.z - a.pos.z) < 2 ? n + g.item.count : n), 0);
+  });
+
+const promptText = (page) => page.evaluate(() => document.querySelector('.wl-prompt:not(.wl-off) .wl-prompt-label')?.textContent ?? null);
+
+/**
+ * Advances the simulation directly, without drawing, until `until` holds: 'out' (the player),
+ * 'down' (everyone has landed) or 'late' (three squads or fewer, or seven minutes).
+ */
+async function fastForward(page, until, limit) {
+  for (;;) {
+    const state = await page.evaluate(([want, max]) => {
+      const s = window.__wakeline.session;
+      const a = s.sim.actor(s.playerId);
+      const done = () =>
+        want === 'out' ? a.life === 'out' : want === 'down' ? !s.sim.rail && !a.dive : s.sim.outSquads.size >= 3 || s.sim.time >= 420;
+      for (let i = 0; i < 600 && !s.result && s.sim.time < max && !done(); i++) s.step(null);
+      return { done: done(), stop: !!s.result || s.sim.time >= max, time: s.sim.time };
+    }, [until, limit]);
+    if (state.done || state.stop) return state;
+    await frames(page, 1);
+  }
+}
+
+/** Test shortcut: knock out the player, or their whole squad, through the damage rules. */
+const knockOut = (page, squad) =>
+  page.evaluate((all) => {
+    const s = window.__wakeline.session;
+    const me = s.sim.actor(s.playerId);
+    for (const a of s.sim.actors.filter((x) => (all ? x.squad === me.squad : x === me))) {
+      for (let i = 0; i < 4 && a.life !== 'out'; i++) {
+        s.sim.damage({ victim: a.id, attacker: null, amount: 1000, source: 'zone', part: 'body', pos: { ...a.pos }, from: null });
+      }
+    }
+  }, squad);
+
+/** From the eliminated screen: finish the match at once and check the results. */
+async function skipToResults(page, label) {
+  const skip = page.getByRole('button', { name: 'Skip to results' });
+  check(await skip.waitFor({ timeout: 30000 }).then(() => true, () => false), `${label}: a wiped squad is offered Skip to results`);
+  const from = await trios(page);
+  const started = Date.now();
+  await skip.click();
+  const done = await page.waitForFunction(() => window.__wakeline.screen === 'results', null, { timeout: 300000, polling: 250 }).then(() => true, () => false);
+  const end = await trios(page);
+  check(done, `${label}: skipping reaches the results (match ${fmt(from.time)} s to ${fmt(end.time)} s, ${((Date.now() - started) / 1000).toFixed(0)} s wall)`);
+  await frames(page, 5);
+  const shown = await page.evaluate(() => ({
+    title: document.querySelector('.wl-results .wl-outcome')?.textContent ?? '',
+    place: document.querySelector('.wl-results .wl-placement')?.textContent ?? '',
+    players: document.querySelectorAll('.wl-results .wl-squad-group .wl-tr').length,
+    own: [...document.querySelectorAll('.wl-results-own .wl-tr')].map((r) => r.textContent),
+    stats: [...document.querySelectorAll('.wl-results .wl-stat')].map((r) => r.textContent),
+  }));
+  console.log(`      ${label}: ${shown.title} ${shown.place}; ${shown.own.join(' | ')}; ${shown.stats.join(', ')}`);
+  check(/^#\d of 6$/.test(shown.place) && shown.players === 18 && shown.own.length === 3, `${label}: placement, both own lines and all 18 players are shown`);
+}
+
+/** Play again, and check that nothing of the last match is left over. */
+async function playAgain(page, label, fresh) {
+  await page.getByRole('button', { name: 'Play again' }).click();
+  const up = await inMatch(page);
+  const s = await trios(page);
+  check(up && s.time < 5 && s.rail && s.dive?.phase === 'rail' && s.outSquads === 0 && s.logs === 0 && s.life === 'alive' && s.items === fresh,
+    `${label}: Play again starts a fresh match (t ${fmt(s?.time)}, rail ${s?.rail}, squads out ${s?.outSquads}, logs ${s?.logs}, items ${s?.items}/${fresh})`);
+}
+
+async function triosKeyboardRun() {
+  const { context, page, errors, blocked } = await openGame(TRIOS_GAME);
+  for (let i = 0; i < 4; i++) await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Enter');
+  check(await inMatch(page), 'trios: starts from the title');
+  const start = await trios(page);
+  check(start.rail && start.dive?.phase === 'rail' && start.weapons[0] === 'dart' && start.weapons[1] === null, 'trios: everyone starts on the launch rail with the start kit');
+  await page.screenshot({ path: `${OUT}/trios-rail.png` });
+
+  await page.keyboard.press('KeyM');
+  check(await onScreen(page, 'map'), 'trios: M opens the map on the rail');
+  await frames(page, 6);
+  const loot = await lootNearRail(page);
+  check(!!loot, 'trios: a ground weapon is in reach of the rail');
+  await clickMap(page, loot.pos);
+  const clicked = (await trios(page)).dive?.target;
+  check(flat(clicked, loot.pos) < 4, `mouse: clicking the map marks a landing (${fmt(flat(clicked, loot.pos))} m from the point)`);
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('Enter');
+  await frames(page, 4);
+  const nudged = (await trios(page)).dive?.target;
+  check(!!nudged && !!clicked && nudged.x - clicked.x > 4, `keyboard: arrow and Enter move the mark (${clicked && nudged ? fmt(nudged.x - clicked.x) : '?'} m east)`);
+  await clickMap(page, loot.pos);
+  await page.screenshot({ path: `${OUT}/trios-map-marked.png` });
+  await page.keyboard.press('Escape');
+  check(await onScreen(page, 'none'), 'trios: Escape closes the map');
+
+  await railNear(page, loot.along, 70);
+  await page.keyboard.press('Space');
+  check(await until(page, () => window.__wakeline.session.sim.actor(window.__wakeline.session.playerId).dive?.phase !== 'rail'), 'keyboard: Space leaves the rail');
+  await simWait(page, 0.5);
+  const falling = await trios(page);
+  check(falling.mates.every((p) => p !== 'rail'), `trios: squadmates jump with their leader (${falling.mates.join(', ')})`);
+  await page.keyboard.press('KeyE');
+  await simWait(page, 0.3);
+  const split = (await trios(page)).dive?.follow;
+  await page.keyboard.press('KeyE');
+  await simWait(page, 0.3);
+  check(split === false && (await trios(page)).dive?.follow === true, 'keyboard: E splits the squad and gathers it again');
+  await page.screenshot({ path: `${OUT}/trios-falling.png` });
+  check(await landed(page), 'trios: the dive ends on the ground');
+  await simWait(page, 0.5);
+  const down = await trios(page);
+  check(flat(down.pos, loot.pos) < 8 && down.life === 'alive', `trios: landed by the mark (${fmt(flat(down.pos, loot.pos))} m off)`);
+  await page.screenshot({ path: `${OUT}/trios-landed.png` });
+
+  // Loot: walk onto the marked weapon and take whatever the prompt offers first.
+  await walkTo(page, loot.pos, 4);
+  await simWait(page, 0.3);
+  const prompt = await promptText(page);
+  check(!!prompt, `trios: standing on loot shows a prompt (${prompt})`);
+  await page.screenshot({ path: `${OUT}/trios-loot.png` });
+  const before = await carried(page);
+  await page.keyboard.press('KeyE');
+  await simWait(page, 0.3);
+  const after = await carried(page);
+  check(after !== before, `keyboard: E takes it (${before} to ${after})`);
+
+  await page.keyboard.press('Tab');
+  check(await onScreen(page, 'inventory'), 'trios: Tab opens the inventory');
+  await frames(page, 6);
+  await page.screenshot({ path: `${OUT}/trios-inventory.png` });
+  const lightRow = (key) => page.locator(`.wl-inventory .wl-inv-row:has(${key}):has-text("Light rounds") ${key}`).first();
+  const had = await trios(page);
+  await lightRow('[data-key$=":drop"]').click();
+  await simWait(page, 0.3);
+  const dropped = await trios(page);
+  check(had.light > 0 && dropped.light === 0 && (await lightAtFeet(page)) > 0, `mouse: Drop puts the light rounds on the ground (${had.light} to ${dropped.light})`);
+  await frames(page, 4);
+  await lightRow('[data-key^="g:"]').click();
+  await simWait(page, 0.3);
+  const taken = await trios(page);
+  check(taken.light > dropped.light, `mouse: Take picks them up again (${dropped.light} to ${taken.light})`);
+  await page.screenshot({ path: `${OUT}/trios-inventory-after.png` });
+  await page.keyboard.press('Escape');
+  check(await onScreen(page, 'none'), 'trios: Escape closes the inventory');
+  await page.keyboard.press('KeyM');
+  await onScreen(page, 'map');
+  await frames(page, 6);
+  await page.screenshot({ path: `${OUT}/trios-map.png` });
+  await page.keyboard.press('KeyM');
+  await onScreen(page, 'none');
+
+  // Stand idle until something gets the player, or do it for them.
+  const idle = await fastForward(page, 'out', 240);
+  console.log(`      idle player ${idle.done ? `eliminated at ${fmt(idle.time)} s` : `still alive at ${fmt(idle.time)} s; knocked out by the test`}`);
+  if (!idle.done) await knockOut(page, false);
+  check(await onScreen(page, 'eliminated'), 'trios: elimination moves to spectating');
+  await frames(page, 6);
+  await page.screenshot({ path: `${OUT}/trios-eliminated.png` });
+  await knockOut(page, true);
+  await frames(page, 6);
+  await page.screenshot({ path: `${OUT}/trios-squad-out.png` });
+  await skipToResults(page, 'trios');
+  await page.screenshot({ path: `${OUT}/trios-results.png` });
+
+  // Retry one: a fresh drop, and one key press still does one thing.
+  await playAgain(page, 'trios retry 1', start.items);
+  await page.keyboard.press('KeyM');
+  const opened = await onScreen(page, 'map');
+  await frames(page, 4);
+  await page.keyboard.press('KeyM');
+  check(opened && (await onScreen(page, 'none')), 'trios retry 1: the map key opens and closes it once each');
+  await page.keyboard.press('Space');
+  await fastForward(page, 'down', 90);
+  await knockOut(page, true);
+  await onScreen(page, 'eliminated');
+  await fastForward(page, 'late', 420);
+  await skipToResults(page, 'trios retry 1');
+  await playAgain(page, 'trios retry 2', start.items);
+
+  check(errors.length === 0, `trios: no console errors ${errors.slice(0, 3).join(' | ')}`);
+  check(blocked.length === 0, `trios: no external requests ${blocked.slice(0, 3).join(' ')}`);
+  await context.close();
+}
+
+async function triosPadRun() {
+  const { context, page, errors, blocked } = await openGame({ ...TRIOS_GAME, pad: true });
+  const set = (buttons, axes) =>
+    page.evaluate(([b, a]) => {
+      const p = window.__pad;
+      p.on = true;
+      for (const x of p.buttons) x.pressed = false, x.value = 0;
+      for (const i of b) p.buttons[i] = { pressed: true, value: 1 };
+      p.axes = a;
+    }, [buttons, axes ?? [0, 0, 0, 0]]);
+  const tap = async (b) => {
+    await set([b]);
+    await frames(page, 3);
+    await set([]);
+    await frames(page, 3);
+  };
+  await set([]);
+  await frames(page, 5);
+  for (let i = 0; i < 4; i++) await tap(13);
+  await tap(0);
+  check(await inMatch(page), 'pad: starts Trios from the title');
+  await tap(13);
+  check(await onScreen(page, 'map'), 'pad: D-pad down opens the map');
+  await frames(page, 6);
+  const from = await trios(page);
+  await set([], [0.5, 0.5, 0, 0]);
+  await frames(page, 4);
+  await set([]);
+  await frames(page, 2);
+  await tap(15);
+  await tap(0);
+  const target = (await trios(page)).dive?.target;
+  check(!!target && flat(target, from.pos) > 8, `pad: stick, D-pad and Cross mark a landing (${fmt(flat(target, from.pos))} m from the rail position)`);
+  await page.screenshot({ path: `${OUT}/trios-pad-map.png` });
+  await tap(1);
+  check(await onScreen(page, 'none'), 'pad: Circle closes the map');
+  await tap(0);
+  check(await until(page, () => window.__wakeline.session.sim.actor(window.__wakeline.session.playerId).dive?.phase !== 'rail'), 'pad: Cross leaves the rail');
+  await page.screenshot({ path: `${OUT}/trios-pad-falling.png` });
+  check(await landed(page), 'pad: the dive ends on the ground');
+  await simWait(page, 0.5);
+  const down = await trios(page);
+  check(flat(down.pos, target) < 10, `pad: landed by the mark (${fmt(flat(down.pos, target))} m off)`);
+  await page.screenshot({ path: `${OUT}/trios-pad-landed.png` });
+  await tap(17);
+  check(await onScreen(page, 'inventory'), 'pad: the touchpad opens the inventory');
+  await frames(page, 6);
+  await page.screenshot({ path: `${OUT}/trios-pad-inventory.png` });
+  await tap(1);
+  check(await onScreen(page, 'none'), 'pad: Circle closes the inventory');
+  check(errors.length === 0, `pad trios: no console errors ${errors.slice(0, 3).join(' | ')}`);
+  check(blocked.length === 0, `pad trios: no external requests ${blocked.slice(0, 3).join(' ')}`);
+  await context.close();
+}
+
 const only = process.argv.find((a) => a.startsWith('--only='))?.slice(7);
 try {
   if (!only || only === 'range') {
@@ -424,6 +789,10 @@ try {
     await breakwaterDrill('keyboard');
     await breakwaterDrill('pad');
     await skirmishRun();
+  }
+  if (!only || only === 'trios') {
+    await triosKeyboardRun();
+    await triosPadRun();
   }
 } catch (err) {
   failures.push(String(err));

@@ -61,6 +61,16 @@ export function launchWake(sim: Sim, a: Actor): Wake | null {
   return wake;
 }
 
+/** Which way the ribbon set out: its direction over its first few metres. */
+function headingOf(points: readonly Vec3[]): Vec3 {
+  let length = 0;
+  for (let i = 1; i < points.length; i++) {
+    length += hdistance(points[i - 1]!, points[i]!);
+    if (length >= WAKE.headingSpan) return hdir(points[0]!, points[i]!);
+  }
+  return hdir(points[0]!, points[points.length - 1]!);
+}
+
 function grow(sim: Sim, w: Wake): void {
   const creator = sim.actor(w.creator);
   if (!creator || creator.life !== 'alive' || creator.move.mantle || creator.move.cable || creator.move.forced) {
@@ -84,14 +94,12 @@ function grow(sim: Sim, w: Wake): void {
     w.growing = false;
     return;
   }
-  if (w.points.length >= 2) {
-    const prev = w.points[w.points.length - 2]!;
-    const a = hdir(prev, last);
-    const b = hdir(last, next);
-    if (hlength(a) > 0 && hlength(b) > 0 && a.x * b.x + a.z * b.z < Math.cos(WAKE.reversalAngle)) {
-      w.growing = false;
-      return;
-    }
+  // A hard reversal: a sharp kink, or having come round too far from where the ribbon set out.
+  const step = hdir(last, next);
+  const against = (d: Vec3) => hlength(d) > 0 && hlength(step) > 0 && d.x * step.x + d.z * step.z < Math.cos(WAKE.reversalAngle);
+  if (w.points.length >= 2 && (against(hdir(w.points[w.points.length - 2]!, last)) || against(headingOf(w.points)))) {
+    w.growing = false;
+    return;
   }
   w.points.push(next);
   w.length += distance(last, next);

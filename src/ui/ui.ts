@@ -13,6 +13,7 @@ import type { NavDir } from './nav';
 import { eliminatedScreen } from './screens/eliminated';
 import { errorScreen } from './screens/error';
 import { inventoryScreen } from './screens/inventory';
+import { loadingScreen } from './screens/loading';
 import { mapScreen } from './screens/map';
 import { pauseScreen } from './screens/pause';
 import { resultsScreen } from './screens/results';
@@ -78,6 +79,7 @@ export function createUI(root: HTMLElement, deps: UiDeps): GameUI {
   function build(s: Screen, data: ShowData | undefined): ScreenView | null {
     switch (s) {
       case 'title': return titleScreen(context);
+      case 'loading': return loadingScreen(context, data);
       case 'pause': return pauseScreen(context, data);
       case 'settings': return settingsScreen(context);
       case 'results': return resultsScreen(context, data);

@@ -84,6 +84,16 @@ const PING_PATHS: Record<PingMarkKind, string> = {
 
 export const pingIcon = (kind: PingMarkKind, cls = 'wl-ping-icon'): SVGSVGElement => svg(PING_PATHS[kind], '0 0 32 32', cls);
 
+// Trios objectives: a flight log is a tagged canister, a launch station a mast with signal arcs.
+export const logIcon = (cls = 'wl-obj-icon'): SVGSVGElement =>
+  svg(fill('M10 4h12v4h3v18a3 3 0 01-3 3H10a3 3 0 01-3-3V8h3z', 'opacity=".95"') + '<path d="M12 14h8 M12 19h8 M12 24h5" stroke="#14213a" stroke-width="2.4" stroke-linecap="round"/>', '0 0 32 32', cls);
+
+export const stationIcon = (cls = 'wl-obj-icon'): SVGSVGElement =>
+  svg(stroke('M16 13v16 M10 29h12', 3) + fill('M16 8a3.4 3.4 0 110 6.8 3.4 3.4 0 010-6.8z') + stroke('M9.5 18a9 9 0 010-13 M22.5 5a9 9 0 010 13', 2.4) + stroke('M5 21a14 14 0 010-19 M27 2a14 14 0 010 19', 1.6), '0 0 32 32', cls);
+
+export const landingIcon = (cls = 'wl-obj-icon'): SVGSVGElement =>
+  svg(fill('M16 3l9 11h-5v7h-8v-7H7z') + stroke('M5 24c0 3 5 5 11 5s11-2 11-5', 2.6), '0 0 32 32', cls);
+
 /** Medical cross used by downed-ally markers. */
 export const crossIcon = (cls = 'wl-cross'): SVGSVGElement => svg(fill('M12 4h8v8h8v8h-8v8h-8v-8H4v-8h8z'), '0 0 32 32', cls);
 

@@ -1,0 +1,214 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createBotDirector } from '../src/ai/director';
+import { buildNav, createFollower } from '../src/ai/nav';
+import { gift, want } from '../src/ai/trios/gear';
+import { DT } from '../src/config/game';
+import { WEAPONS } from '../src/config/weapons';
+import { clamp, hdistance, vec, wrapAngle } from '../src/core/math';
+import { newMoveState, newWeapon } from '../src/sim/actor';
+import { emptyCommand } from '../src/sim/commands';
+import type { Command } from '../src/sim/commands';
+import type { GameEvent } from '../src/sim/events';
+import { createTriosRules } from '../src/sim/modes/trios';
+import { Sim } from '../src/sim/sim';
+import type { Actor } from '../src/sim/types';
+import { MapBuilder } from '../src/world/map';
+import type { MapDef } from '../src/world/map';
+import { makeSim, seconds } from './helpers';
+
+// ---------------------------------------------------------------- fixture
+
+const DISTRICTS = [['North', 0, -35], ['East', 35, 0], ['South', 0, 35], ['West', -35, 0]] as const;
+const ROOFS = [[-25, -25], [25, -25], [-25, 25], [25, 25]] as const;
+
+/** A 120 m square with four districts, four flat-roofed blocks and two launch stations. */
+function fixture(): MapDef {
+  const b = new MapBuilder('ai-trios-fixture', 'Trios bot fixture', { min: vec(-60, -10, -60), max: vec(60, 40, 60) }, -8);
+  b.box(-60, -1, -60, 60, 0, 60, 'salt');
+  for (const [x, z] of ROOFS) b.box(x - 6, 0, z - 6, x + 6, 4, z + 6, 'ceramic');
+  for (const [name, x, z] of DISTRICTS) {
+    b.area(name, x, 0, z, 16);
+    for (let i = 0; i < 6; i++) b.loot(x + Math.cos((i * Math.PI) / 3) * 6, 0, z + Math.sin((i * Math.PI) / 3) * 6, name);
+    b.crate(x, 0, z, name);
+  }
+  b.station(-12, 0, 0);
+  b.station(12, 0, 0);
+  return b.build();
+}
+/** Shared, so bot navigation is baked once. */
+const MAP = fixture();
+
+interface Match {
+  sim: Sim;
+  events: GameEvent[];
+  /** Run the bots for `ticks`, or until `done`. `still` actors are given no commands. */
+  play(ticks: number, still?: (a: Actor) => boolean, done?: () => boolean): void;
+}
+
+function match(human: boolean, seed = 7): Match {
+  const sim = new Sim(MAP, createTriosRules({ specialist: 'skiff', human, thirdParty: false, squads: 2, drill: false, round: 1, score: [] }), seed);
+  const bots = createBotDirector({ difficulty: 'normal', seed });
+  const events: GameEvent[] = [];
+  return {
+    sim,
+    events,
+    play(ticks, still = () => false, done = () => false) {
+      for (let t = 0; t < ticks && !done(); t++) {
+        const cmds = new Map<number, Command>();
+        bots.think(sim, cmds);
+        for (const a of sim.actors) if (still(a)) cmds.delete(a.id);
+        sim.step(cmds);
+        events.push(...sim.events);
+      }
+    },
+  };
+}
+
+function place(a: Actor, x: number, z: number): void {
+  a.pos = vec(x, 0.01, z);
+  a.prevPos = vec(x, 0.01, z);
+  a.vel = vec();
+  a.move = newMoveState(a.pos);
+}
+
+/** Ride out the drop with a second squad that never acts, then park it far off in a corner. */
+function landedWithHuman(): Match {
+  const m = match(true);
+  m.play(seconds(60), (a) => a.human || a.squad !== 0, () => m.sim.actors.every((a) => !a.dive));
+  assert.ok(m.sim.actors.every((a) => !a.dive), 'everyone is down');
+  m.sim.actors.filter((a) => a.squad === 1).forEach((a, i) => place(a, 56 - i * 2, 56));
+  m.sim.actors.filter((a) => a.squad === 0).forEach((a, i) => place(a, -30 + i * 2, 10));
+  return m;
+}
+
+// ---------------------------------------------------------------- tests
+
+test('bots drop, land and arm themselves through ordinary commands', () => {
+  const { sim, events, play } = match(false, 3);
+  const armed = new Set<number>();
+  play(seconds(60), undefined, () => {
+    for (const a of sim.actors) {
+      if (!a.dive && a.weapons.some((w) => w && w.id !== 'dart' && w.ammo + a.ammo[WEAPONS[w.id].ammo] > 0)) armed.add(a.id);
+    }
+    return armed.size === sim.actors.length;
+  });
+  assert.equal(armed.size, sim.actors.length, 'every bot found a gun with something to fire');
+  assert.ok(events.some((e) => e.t === 'pickup'), 'guns were picked up, not granted');
+});
+
+test('a bot brings its human squadmate back: fetches the log, holds the station, lets go when hit', () => {
+  const m = landedWithHuman();
+  const { sim, events } = m;
+  const human = sim.actors[0]!;
+  const enemy = sim.actors.find((a) => a.squad === 1)!;
+  const inert = (a: Actor) => a.human || a.squad !== 0;
+  m.play(seconds(2), inert);
+  place(human, -20, 6);
+  for (let blow = 0; blow < 2; blow++) sim.damage({ victim: human.id, attacker: null, amount: 1000, source: 'zone', part: 'body', pos: human.pos, from: null });
+  m.play(1, inert);
+  assert.equal(human.life, 'out');
+  assert.equal(sim.logs.length, 1, 'their flight log is on the ground');
+
+  const caller = () => sim.actors.find((a) => a.interaction?.kind === 'station');
+  m.play(seconds(40), inert, () => !!caller());
+  const bot = caller();
+  assert.ok(bot, 'a bot took the log to a launch station and started the call');
+  assert.equal(sim.logs[0]!.holder, bot.id);
+
+  // Shot at mid-call: it drops the call to deal with it.
+  m.play(seconds(1), inert);
+  const before = events.length;
+  sim.damage({ victim: bot.id, attacker: enemy.id, amount: 20, source: 'latch', part: 'body', pos: bot.pos, from: vec(enemy.pos.x, 1.5, enemy.pos.z) });
+  m.play(seconds(1), inert);
+  assert.ok(events.slice(before).some((e) => e.t === 'station' && e.phase === 'cancel'), 'the call was abandoned');
+  assert.equal(human.life, 'out');
+
+  // Then tries again, and finishes.
+  m.play(seconds(40), inert, () => human.life === 'alive');
+  assert.equal(human.life, 'alive', 'the player is back');
+  assert.ok(human.returned);
+  assert.equal(sim.metrics.returns, 1);
+  assert.equal(sim.metrics.illegalReturns, 0);
+  assert.equal(sim.logs.length, 0);
+  assert.ok(events.some((e) => e.t === 'ack' && /flight log|back/.test(e.text)), 'the bot said what it was doing');
+});
+
+test('bots caught outside the coming circle are inside it before the front starts to close', () => {
+  const m = match(false, 11);
+  const { sim } = m;
+  const idle = (a: Actor) => a.squad !== 0;
+  m.play(seconds(60), idle, () => sim.zone!.shrinkStart !== Infinity && sim.actors.every((a) => !a.dive));
+  const z = sim.zone!;
+  assert.ok(z.phase === 1 && sim.time < z.shrinkStart, 'the first circle has been announced');
+  // As far outside it as the map goes; the other squad is parked well away.
+  const sx = z.next.x > 0 ? -1 : 1;
+  const sz = z.next.z > 0 ? -1 : 1;
+  const squad = sim.actors.filter((a) => a.squad === 0);
+  squad.forEach((a, i) => place(a, sx * (56 - i * 2), sz * 56));
+  sim.actors.filter((a) => a.squad === 1).forEach((a, i) => place(a, -sx * (56 - i * 2), -sz * 56));
+  assert.ok(squad.every((a) => hdistance(a.pos, vec(z.next.x, 0, z.next.z)) > z.next.r + 5), 'they start well outside');
+
+  const start = z.shrinkStart;
+  m.play(seconds(start - sim.time), idle);
+  for (const a of squad) {
+    assert.ok(hdistance(a.pos, vec(z.next.x, 0, z.next.z)) <= z.next.r, `${a.name} is inside`);
+    assert.equal(a.health, 100);
+  }
+});
+
+test('a bot shoved against a door jamb slides off it even while its goal keeps moving', () => {
+  // Bounds as wide as a large map's, so the walking grid is as coarse as it is there.
+  const b = new MapBuilder('ai-trios-doorway', 'Doorway fixture', { min: vec(-152, -10, -152), max: vec(152, 20, 152) }, -8);
+  b.box(-20, -1, -20, 20, 0, 20, 'salt');
+  b.box(-0.6, 0, -20, -0.2, 8, -0.9, 'steel');
+  b.box(-0.6, 0, 0.9, -0.2, 8, 20, 'steel');
+  const map = b.build();
+  // Touching the wall a few centimetres short of the opening, with a squadmate standing so that
+  // keeping clear of it cancels the sideways part of the way in.
+  const sim = makeSim([{ pos: vec(-0.951, 0, -0.583) }, { pos: vec(-0.851, 0, 0.385) }], {}, undefined, map);
+  const me = sim.actors[0]!;
+  me.yaw = -Math.PI / 2;
+  const follower = createFollower(buildNav(map), { stalls: 0, replans: 0, unexpectedFalls: 0 });
+  let face: number | null = null;
+  for (let t = 0; t < seconds(4) && me.pos.x < 0.5; t++) {
+    // A leader on the move: the goal shifts often enough to force a fresh route every time.
+    follower.setDestination(vec(10, 0, Math.floor(sim.time / 0.4) % 2 ? -9 : -11), 1.5);
+    const cmd = emptyCommand();
+    cmd.dYaw = clamp(wrapAngle((face ?? me.yaw) - me.yaw), -10 * DT, 10 * DT);
+    const r = follower.step(sim, me, cmd, { viewYaw: wrapAngle(me.yaw + cmd.dYaw), sprint: true, crouch: false });
+    face = r.faceYaw ?? r.travelYaw;
+    cmd.released = me.heldButtons & ~cmd.held;
+    sim.step(new Map([[me.id, cmd]]));
+  }
+  assert.ok(me.pos.x >= 0.5, `through the doorway (stopped at ${me.pos.x.toFixed(2)}, ${me.pos.z.toFixed(2)})`);
+});
+
+test('a swap is only ever one way, and only what is useless or surplus is given away', () => {
+  const { sim } = match(false);
+  const [a, b] = sim.actors as [Actor, Actor];
+  const guns = ['latch', 'bristle', 'bellows', 'sounder', 'kiln'] as const;
+  a.ammo = { light: 90, heavy: 40, shells: 20 };
+  for (const held of guns) {
+    for (const other of guns) {
+      for (const offered of guns) {
+        a.weapons = [newWeapon(held), newWeapon(other)];
+        const w = want(a, { type: 'weapon', weapon: newWeapon(offered) });
+        if (!w) continue;
+        const slot = w.slot!;
+        const dropped = a.weapons[slot]!;
+        a.weapons[slot] = newWeapon(offered);
+        assert.equal(want(a, { type: 'weapon', weapon: dropped }), null, `${held}+${other}: ${offered} for ${dropped.id} and back`);
+      }
+    }
+  }
+  a.weapons = [newWeapon('latch'), null];
+  a.ammo = { light: 90, heavy: 60, shells: 0 };
+  b.weapons = [newWeapon('sounder'), null];
+  b.ammo = { light: 0, heavy: 0, shells: 0 };
+  a.items = { ...a.items, cell: 0, pack: 0, dressing: 0 };
+  a.frags = 0;
+  a.clouds = 0;
+  assert.ok(gift(a, b) !== null, 'heavy rounds are no use to the giver');
+  assert.equal(gift(b, a), null, 'and nothing to spare the other way');
+});

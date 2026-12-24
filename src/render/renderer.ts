@@ -3,8 +3,8 @@
  * driven by simulation state and events, the camera, and hosts the first-person viewmodel pass.
  */
 import {
-  BufferAttribute, BufferGeometry, DirectionalLight, Fog, Group, HemisphereLight, NeutralToneMapping, PCFShadowMap,
-  Points, Scene, ShaderMaterial, Vector3, WebGLRenderer,
+  BatchedMesh, BufferAttribute, BufferGeometry, DirectionalLight, Fog, Group, HemisphereLight, NeutralToneMapping,
+  PCFShadowMap, Points, Scene, ShaderMaterial, Vector3, WebGLRenderer,
 } from 'three';
 import type { Mesh } from 'three';
 import type { GameRenderer, ViewState } from '../app/contracts';
@@ -22,6 +22,7 @@ import type { FrameContext, QualityPreset } from './context';
 import { createDecor } from './decor';
 import type { DecorView } from './decor';
 import { Devices } from './devices';
+import { DiveEffects } from './dive';
 import { createDoors } from './doors';
 import type { DoorView } from './doors';
 import { Effects } from './effects';
@@ -32,17 +33,24 @@ import { ScreenHaze } from './overlay';
 import { Pickups } from './pickups';
 import { Pings } from './pings';
 import { Ribbons } from './ribbons';
+import { LaunchRailView } from './rail';
 import { createSigns } from './signs';
 import type { SignView } from './signs';
 import { createSky, SUN_DIRECTION } from './sky';
 import type { SkyView } from './sky';
+import { Stations } from './stations';
 import { TextureLibrary } from './textures';
 import { createViewModel } from './viewmodel';
 import { Wakes } from './wakes';
 import { SaltFront } from './zone';
 
+/** Maps wider than this are chunked, batched and given their own fog and shadow handling. */
+const LARGE_MAP = 220;
 /** Half-size of the sun shadow window on maps too large to cover at once. */
 const SHADOW_SPAN = 48;
+/** Eye heights above which a large map is shadowed whole, and below which it goes back to a window. */
+const AIR_SHADOW_UP = 40;
+const AIR_SHADOW_DOWN = 28;
 const MOTES = 320;
 
 /** Round, soft salt grains that fade out before they get close enough to read as blobs. */
@@ -91,6 +99,10 @@ class WorldRenderer implements GameRenderer {
   private readonly wakes: Wakes;
   private readonly devices: Devices;
   private readonly pickups: Pickups;
+  private readonly stations: Stations;
+  private readonly rail: LaunchRailView;
+  private readonly dive = new DiveEffects();
+  private airShadow = false;
   private readonly clouds: Clouds;
   private readonly front: SaltFront;
   private readonly pings = new Pings();
@@ -146,6 +158,8 @@ class WorldRenderer implements GameRenderer {
     this.wakes = new Wakes(this.ribbons, this.effects.particles.light);
     this.devices = new Devices(this.materials.trim, this.textures, this.materials.time, this.ribbons, this.effects.particles.light);
     this.pickups = new Pickups(this.materials.trim, this.effects.particles);
+    this.stations = new Stations(this.materials.trim, this.effects.particles, this.textures);
+    this.rail = new LaunchRailView(this.materials.trim, this.textures);
     this.clouds = new Clouds(this.textures.get('smoke'));
     this.front = new SaltFront(this.textures.get('smoke'));
     this.haze = new ScreenHaze(this.textures.get('smoke'));
@@ -156,7 +170,8 @@ class WorldRenderer implements GameRenderer {
     this.motes = this.createMotes();
     this.scene.add(
       this.effects.group, this.characters.group, this.ribbons.mesh, this.devices.group, this.pickups.group,
-      this.clouds.group, this.front.group, this.pings.group, this.haze.mesh, this.motes,
+      this.stations.group, this.rail.group, this.dive.group, this.clouds.group, this.front.group, this.pings.group,
+      this.haze.mesh, this.motes,
     );
 
     canvas.addEventListener('webglcontextlost', this.onContextLost);
@@ -209,7 +224,10 @@ class WorldRenderer implements GameRenderer {
     const w = this.world;
     if (!w) return;
     this.scene.remove(w.root);
-    for (const m of w.meshes) m.geometry.dispose();
+    for (const m of w.meshes) {
+      if (m instanceof BatchedMesh) m.dispose();
+      else m.geometry.dispose();
+    }
     w.decor.dispose();
     w.doors.dispose();
     w.signs.dispose();
@@ -220,9 +238,10 @@ class WorldRenderer implements GameRenderer {
   loadMap(map: MapDef): void {
     this.unloadWorld();
     const info = analyzeMap(map);
-    const buckets = new MeshBuckets(info.extent > 220 ? 110 : 0);
+    const large = info.extent > LARGE_MAP;
+    const buckets = new MeshBuckets(large ? 110 : 0);
     addBrushes(map, buckets);
-    const decor = createDecor(map, buckets, this.materials);
+    const decor = createDecor(map, buckets, this.materials, large);
     const meshes = buckets.finalize(this.materials);
     const doors = createDoors(map, this.materials);
     const signs = createSigns(map, Math.min(8, this.renderer.capabilities.getMaxAnisotropy()));
@@ -233,8 +252,10 @@ class WorldRenderer implements GameRenderer {
     this.scene.fog = new Fog(map.sky.horizon, map.sky.fogNear, map.sky.fogFar);
     this.renderer.setClearColor(map.sky.horizon);
     this.world = { map, info, root, meshes, decor, doors, signs, sky };
-    this.pickups.loadMap(map);
-    this.front.setGround(info.groundY);
+    this.rig.setWorld(info, large);
+    this.stations.loadMap(map);
+    this.front.setGround(info.groundY, large);
+    this.airShadow = false;
     this.setupShadow();
     this.resetEffects();
     this.renderer.compile(this.scene, this.rig.camera);
@@ -243,14 +264,23 @@ class WorldRenderer implements GameRenderer {
   private setupShadow(): void {
     const info = this.world?.info;
     if (!info) return;
-    const span = info.extent <= 130 ? info.extent * 0.62 + 4 : SHADOW_SPAN;
+    const air = this.airShadow;
+    const span = air ? info.extent * 0.71 : info.extent <= 130 ? info.extent * 0.62 + 4 : SHADOW_SPAN;
     const camera = this.sun.shadow.camera;
     camera.left = camera.bottom = -span;
     camera.right = camera.top = span;
     camera.near = 1;
-    camera.far = 260;
+    camera.far = air ? info.extent * 1.6 : 260;
     camera.updateProjectionMatrix();
+    // Coarser texels need more bias to stay clean.
+    this.sun.shadow.normalBias = air ? 0.35 : 0.035;
+    this.sun.shadow.bias = air ? -0.0003 : -0.0006;
     this.shadowCenter.x = Infinity;
+  }
+
+  /** How far the sun sits from the middle of the shadow window. */
+  private get sunDistance(): number {
+    return this.airShadow ? this.world!.info.extent * 0.8 : 120;
   }
 
   /** Keep the shadow window over the view; 'static' quality redraws only when it moves. */
@@ -259,7 +289,13 @@ class WorldRenderer implements GameRenderer {
     if (!info || this.quality.shadows === 'none') return;
     const camera = this.rig.camera;
     const target = this.probe;
-    if (info.extent <= 130) target.copy(info.center);
+    // From high over a large map one bake covers everything, instead of a window chasing the dive.
+    const air = info.extent > LARGE_MAP && camera.position.y - info.groundY > (this.airShadow ? AIR_SHADOW_DOWN : AIR_SHADOW_UP);
+    if (air !== this.airShadow) {
+      this.airShadow = air;
+      this.setupShadow();
+    }
+    if (info.extent <= 130 || air) target.copy(info.center);
     else if (this.quality.shadows === 'static') {
       // Centred on the eye and moved only once it has travelled well away, so redraws stay rare.
       const c = this.shadowCenter;
@@ -274,7 +310,7 @@ class WorldRenderer implements GameRenderer {
     if (target.distanceToSquared(this.shadowCenter) > 0.25) {
       this.shadowCenter.copy(target);
       this.sun.target.position.copy(target);
-      this.sun.position.copy(SUN_DIRECTION).multiplyScalar(120).add(target);
+      this.sun.position.copy(SUN_DIRECTION).multiplyScalar(this.sunDistance).add(target);
       this.sun.target.updateMatrixWorld();
       this.shadowStale = this.quality.shadows === 'static';
     }
@@ -374,7 +410,7 @@ class WorldRenderer implements GameRenderer {
     // Events first so this frame's poses and particles include them.
     this.effects.handle(events, ctx);
     this.characters.handle(events, settings.access.reducedFlash);
-    this.pickups.handle(events);
+    this.stations.handle(events, ctx);
     for (const e of events) if (e.t === 'sensor') this.devices.pulse(e.device, this.clock);
     if (this.effects.shake > 0) {
       this.rig.addShake(this.effects.shake);
@@ -390,6 +426,9 @@ class WorldRenderer implements GameRenderer {
     this.devices.update(ctx);
     this.ribbons.end();
     this.pickups.update(ctx);
+    this.stations.update(ctx);
+    this.rail.update(ctx);
+    this.dive.update(ctx);
     this.clouds.update(ctx);
     this.front.update(ctx);
     this.pings.update(ctx);
@@ -402,6 +441,7 @@ class WorldRenderer implements GameRenderer {
       view.cinematic ? 0 : this.front.exposure(ctx, p.x, p.z),
       settings.access.reducedMotion ? 0 : this.clock,
     );
+    this.updateFog(world);
     this.updateShadow();
     if (this.shadowStale) this.bakeShadows(world);
 
@@ -419,6 +459,15 @@ class WorldRenderer implements GameRenderer {
     this.frameStats.triangles = renderer.info.render.triangles;
   }
 
+  /** On a large map the haze draws back as the eye climbs, so districts read from the air. */
+  private updateFog(world: World): void {
+    const fog = this.scene.fog;
+    if (!(fog instanceof Fog) || world.info.extent <= LARGE_MAP) return;
+    const k = Math.max(0, Math.min(1, (this.rig.camera.position.y - world.info.groundY - 12) / 70));
+    fog.near = world.map.sky.fogNear * (1 + 0.9 * k);
+    fog.far = world.map.sky.fogFar * (1 + 0.6 * k);
+  }
+
   // ------------------------------------------------------------ rest of the contract
 
   project(x: number, y: number, z: number): { x: number; y: number; visible: boolean; behind: boolean } {
@@ -434,6 +483,9 @@ class WorldRenderer implements GameRenderer {
     this.characters.reset();
     this.devices.reset();
     this.pickups.reset();
+    this.stations.reset();
+    this.rail.reset();
+    this.dive.reset();
     this.clouds.reset();
     this.pings.reset();
     this.world?.doors.reset();
@@ -449,6 +501,9 @@ class WorldRenderer implements GameRenderer {
     this.characters.dispose();
     this.devices.dispose();
     this.pickups.dispose();
+    this.stations.dispose();
+    this.rail.dispose();
+    this.dive.dispose();
     this.clouds.dispose();
     this.pings.dispose();
     this.ribbons.dispose();

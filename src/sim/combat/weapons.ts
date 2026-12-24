@@ -13,7 +13,7 @@ import type { ConsumableKind } from '../../config/tuning';
 import { shotInterval, WEAPONS } from '../../config/weapons';
 import type { WeaponDef } from '../../config/weapons';
 import type { Vec3 } from '../../core/math';
-import { addS, approach, clamp, clone, cross, DEG, distance, dot, flatForward, flatRight, forwardFromAngles, hlength, normalize, sub, vec } from '../../core/math';
+import { addS, approach, clamp, clone, cross, DEG, distance, dot, flatForward, flatRight, forwardFromAngles, hdistance, hlength, normalize, sub, vec } from '../../core/math';
 import { Flag } from '../../world/brush';
 import { eyePos, magazineSize } from '../actor';
 import { adsTimeFor } from '../items/inventory';
@@ -22,8 +22,12 @@ import type { Command, CommandAction } from '../commands';
 import type { Sim } from '../sim';
 import type { Actor, WeaponState } from '../types';
 import { chestPos, rayActor } from './hitbox';
+import { releasePoint } from './throwables';
 
 const SEMI_BUFFER = 0.09;
+
+/** A consumable in use also remembers whether Sprint was being held without pushing forward. */
+type HealUse = NonNullable<Actor['heal']> & { sprintWaiting?: boolean };
 
 /** Ring pattern for the scattergun, in units of the weapon's pellet spread. */
 const PELLET_PATTERN: [number, number][] = [
@@ -56,6 +60,7 @@ export function startReload(sim: Sim, a: Actor): boolean {
   const def = WEAPONS[w.id];
   if (w.ammo >= magazineSize(w) || a.ammo[def.ammo] <= 0) return false;
   cancelHeal(sim, a);
+  a.triggerBuffer = 0; // Reloading supersedes a click still waiting to fire.
   const empty = w.ammo === 0;
   const dur = (empty ? def.reloadEmpty : def.reload) * (w.att.handling === 'grip' ? 0.85 : 1);
   a.reload = { slot: a.active, start: sim.time, end: sim.time + dur, empty };
@@ -95,6 +100,7 @@ function setHolstered(sim: Sim, a: Actor, on: boolean): void {
   a.holstered = on;
   cancelReload(sim, a);
   a.ads = 0;
+  if (on) a.triggerBuffer = 0; // A click still waiting to fire must not draw the gun again.
   const w = activeWeapon(a);
   if (!on && w) a.readyAt = sim.time + WEAPONS[w.id].drawTime;
   sim.emit({ t: 'sound', actor: a.id, kind: on ? 'holster' : 'draw', pos: clone(a.pos), loud: 6 });
@@ -120,6 +126,7 @@ export function useConsumable(sim: Sim, a: Actor, kind: ConsumableKind): boolean
   cancelReload(sim, a);
   cancelHeal(sim, a);
   a.ability.preview = null;
+  a.triggerBuffer = 0;
   a.heal = { kind, start: sim.time, end: sim.time + c.time };
   a.move.sprinting = false;
   sim.emit({ t: 'heal', actor: a.id, kind, phase: 'start', pos: clone(a.pos) });
@@ -213,7 +220,7 @@ function shoot(sim: Sim, a: Actor, w: WeaponState): void {
     const hit = sim.world.ray(eye, addS(eye, dir, def.range), Flag.Shot);
     let aimT = hit.fraction * def.range;
     for (const o of enemies) {
-      const r = rayActor(eye, dir, aimT, o);
+      const r = rayActor(eye, dir, aimT, o, sim.world);
       if (r) aimT = r.t;
     }
     const aim = addS(eye, dir, Math.max(aimT, 0.05));
@@ -242,8 +249,9 @@ function updateFire(sim: Sim, a: Actor, c: Command): void {
   const firePressed = pressed(c, Btn.Fire) && !a.fireLatch;
   const fireHeld = held(c, Btn.Fire) && !a.fireLatch;
   if (firePressed) a.triggerBuffer = sim.time + SEMI_BUFFER;
-  const wants = def.auto ? fireHeld || firePressed : a.triggerBuffer >= sim.time - 1e-9;
-  if (!wants) return;
+  // A press is owed one round until its buffer runs out; only automatics repeat while held.
+  const owed = a.triggerBuffer >= sim.time - 1e-9;
+  if (!owed && !(def.auto && fireHeld)) return;
   if (a.ability.preview || a.move.mantle || channeling(a) || a.throwState || a.melee) return;
   if (a.holstered) {
     setHolstered(sim, a, false);
@@ -255,14 +263,15 @@ function updateFire(sim: Sim, a: Actor, c: Command): void {
   if (m.sprinting) {
     m.sprinting = false;
     a.readyAt = Math.max(a.readyAt, sim.time + def.sprintToFire);
+    // The press that broke the sprint waits for the gun to come up, however short the click was.
+    if (owed) a.triggerBuffer = Math.max(a.readyAt, w.nextShotAt) + SEMI_BUFFER;
   }
   if (sim.time + 1e-6 < a.readyAt || sim.time + 1e-6 < w.nextShotAt) return;
   if (w.ammo <= 0) {
-    if (firePressed || def.auto) {
-      sim.emit({ t: 'dryFire', actor: a.id });
-      startReload(sim, a);
-      a.triggerBuffer = 0;
-    }
+    // One click per pull, and one when held automatic fire first finds the magazine dry.
+    if (owed || sim.time - w.nextShotAt < DT) sim.emit({ t: 'dryFire', actor: a.id });
+    startReload(sim, a);
+    a.triggerBuffer = 0;
     return;
   }
   if (a.reload) cancelReload(sim, a);
@@ -271,6 +280,17 @@ function updateFire(sim: Sim, a: Actor, c: Command): void {
   // Carry the fractional remainder so tick rounding never slows the fire rate.
   if (w.nextShotAt < sim.time - DT - 1e-6) w.nextShotAt = sim.time;
   w.nextShotAt += shotInterval(def);
+}
+
+/**
+ * A swing reaches what is in front of you, with nothing solid between. Anything closer than 0.8 m,
+ * or within `underfoot` metres across the floor, counts whichever way you face.
+ */
+function swingReaches(sim: Sim, eye: Vec3, forward: Vec3, point: Vec3, underfoot = 0): boolean {
+  const to = normalize(vec(point.x - eye.x, 0, point.z - eye.z));
+  const beside = to.x * forward.x + to.z * forward.z < Math.cos(MELEE.arc);
+  if (beside && distance(eye, point) > 0.8 && hdistance(eye, point) > underfoot) return false;
+  return sim.world.lineClear(eye, point, Flag.Shot);
 }
 
 function meleeStrike(sim: Sim, a: Actor): void {
@@ -283,9 +303,7 @@ function meleeStrike(sim: Sim, a: Actor): void {
     const c = chestPos(o);
     const d = distance(eye, c);
     if (d > MELEE.range + 0.35 || d >= bestD) continue;
-    const to = normalize(vec(c.x - eye.x, 0, c.z - eye.z));
-    if (to.x * f.x + to.z * f.z < Math.cos(MELEE.arc) && d > 0.8) continue;
-    if (!sim.world.lineClear(eye, c, Flag.Shot)) continue;
+    if (!swingReaches(sim, eye, f, c)) continue;
     best = o;
     bestD = d;
   }
@@ -296,6 +314,8 @@ function meleeStrike(sim: Sim, a: Actor): void {
   }
   for (const d of sim.devices) {
     if (d.squad === a.squad || distance(eye, d.pos) > MELEE.range) continue;
+    // Aim just above the device, so one standing on the floor is not hidden by the floor itself.
+    if (!swingReaches(sim, eye, f, vec(d.pos.x, d.pos.y + 0.05, d.pos.z), 0.4)) continue;
     d.hp -= MELEE.damage;
     sim.emit({ t: 'device', device: d.id, kind: d.kind, phase: d.hp <= 0 ? 'destroyed' : 'hit', pos: clone(d.pos), squad: d.squad });
     return;
@@ -315,13 +335,10 @@ function meleeStrike(sim: Sim, a: Actor): void {
 }
 
 function releaseThrow(sim: Sim, a: Actor, kind: 'frag' | 'cloud'): void {
-  const eye = eyePos(a);
   const dir = forwardFromAngles(a.yaw, clamp(a.pitch + (kind === 'frag' ? FRAG.upBias : 0.15), -1.5, 1.5));
   const speed = kind === 'frag' ? FRAG.speed : CLOUD.speed;
-  let start = addS(eye, dir, 0.45);
-  if (!sim.world.lineClear(eye, start, Flag.Shot)) start = eye;
   sim.throwables.push({
-    id: sim.id(), kind, owner: a.id, squad: a.squad, pos: start,
+    id: sim.id(), kind, owner: a.id, squad: a.squad, pos: releasePoint(sim, a, dir),
     vel: vec(dir.x * speed + a.vel.x * 0.4, dir.y * speed, dir.z * speed + a.vel.z * 0.4),
     fuseAt: sim.time + (kind === 'frag' ? FRAG.fuse : CLOUD.deployDelay), resting: false,
   });
@@ -356,16 +373,22 @@ export function updateCombat(sim: Sim, a: Actor, c: Command): void {
       if (k) useConsumable(sim, a, k);
     }
   }
-  // Sprinting (a fresh sprint press while moving forward) interrupts consumables.
-  if (a.heal && pressed(c, Btn.Sprint) && c.moveY > MOVE.sprintForwardThreshold) cancelHeal(sim, a);
+  // Sprinting interrupts consumables: a fresh sprint press on the move, or pushing forward with
+  // Sprint already held. (Auto-sprint only holds the button while moving, so it never does this.)
+  if (a.heal) {
+    const h = a.heal as HealUse;
+    const forward = c.moveY >= MOVE.sprintForwardThreshold;
+    if (forward && (pressed(c, Btn.Sprint) || (held(c, Btn.Sprint) && h.sprintWaiting === true))) cancelHeal(sim, a);
+    else h.sprintWaiting = held(c, Btn.Sprint) && !forward;
+  }
 
-  // Aimed throwables: arm, then a fresh fire press commits; ADS cancels.
-  if (pressed(c, Btn.Throw) && !channeling(a) && !a.throwState) {
+  // Aimed throwables: arm, then a fresh fire press commits; ADS cancels. Not while mantling.
+  if (pressed(c, Btn.Throw) && !channeling(a) && !a.throwState && !a.move.mantle) {
     if (a.ability.preview === 'throwable') a.ability.preview = null;
     else if ((a.throwable === 'frag' ? a.frags : a.clouds) > 0) {
       a.ability.preview = 'throwable';
       cancelHeal(sim, a);
-      if (a.holstered) a.holstered = false;
+      setHolstered(sim, a, false); // A holstered gun comes back with its full draw time.
     } else if ((a.throwable === 'frag' ? a.clouds : a.frags) > 0) {
       a.throwable = a.throwable === 'frag' ? 'cloud' : 'frag';
       a.ability.preview = 'throwable';
@@ -375,7 +398,7 @@ export function updateCombat(sim: Sim, a: Actor, c: Command): void {
     if (pressed(c, Btn.Ads)) {
       a.ability.preview = null;
       a.adsLatch = true;
-    } else if (pressed(c, Btn.Fire) && !a.fireLatch) {
+    } else if (pressed(c, Btn.Fire) && !a.fireLatch && !a.move.mantle) {
       const kind = a.throwable;
       a.ability.preview = null;
       a.fireLatch = true;
@@ -390,8 +413,16 @@ export function updateCombat(sim: Sim, a: Actor, c: Command): void {
     const t = sim.time - a.throwState.start;
     const dur = a.throwState.kind === 'frag' ? FRAG.throwTime : CLOUD.throwTime;
     const release = dur * 0.55;
-    if (t >= release && t - DT < release) releaseThrow(sim, a, a.throwState.kind);
-    if (t >= dur) a.throwState = null;
+    if (a.move.mantle) a.throwState.start += DT; // Both hands are on the ledge: the throw waits.
+    else if (channeling(a) && t - DT < release) {
+      // A revive started before the release: the grenade goes back on the belt.
+      if (a.throwState.kind === 'frag') a.frags++;
+      else a.clouds++;
+      a.throwState = null;
+    } else {
+      if (t >= release && t - DT < release) releaseThrow(sim, a, a.throwState.kind);
+      if (t >= dur) a.throwState = null;
+    }
   }
 
   if (pressed(c, Btn.Melee) && sim.time >= a.meleeReadyAt && !channeling(a) && !a.throwState && !a.move.mantle) {

@@ -12,7 +12,8 @@ import type { WakeReading } from '../../sim/abilities';
 import { bodyHeight } from '../../sim/actor';
 import type { Actor, PingMark, PingMarkKind } from '../../sim/types';
 import { clamp01, h, pulse, setClass, setShown, setStyle, setText } from '../dom';
-import { crossIcon, pingIcon } from '../icons';
+import { crossIcon, landingIcon, logIcon, pingIcon, stationIcon } from '../icons';
+import type { Objective } from '../match-info';
 import { actorName, screenBearing } from './types';
 import type { HudFrame } from './types';
 
@@ -54,6 +55,10 @@ interface Mark {
   y: number;
 }
 
+const OBJECTIVE_ICONS: Record<Objective['kind'], () => SVGSVGElement> = { log: logIcon, station: stationIcon, signal: stationIcon, landing: landingIcon };
+/** Marker height above the thing itself. */
+const OBJECTIVE_HEIGHT: Record<Objective['kind'], number> = { log: 0.9, station: 2.8, signal: 2.8, landing: 1.5 };
+
 const spot = { x: 0, y: 0, off: false };
 
 function move(el: HTMLElement, x: number, y: number): void {
@@ -64,6 +69,7 @@ export class WorldMarks {
   readonly el = h('div', 'wl-world');
   private readonly pings = new Map<number, Mark>();
   private readonly mates = new Map<string, Mark>();
+  private readonly goals = new Map<string, Mark>();
   private readonly wakeTags: Mark[] = [];
   private readings: WakeReading[] = [];
   private readingsAt = -1;
@@ -193,9 +199,33 @@ export class WorldMarks {
     }
   }
 
+  private updateObjectives(f: HudFrame, renderer: GameRenderer): void {
+    for (const m of this.goals.values()) m.seen = false;
+    for (const o of f.objectives) {
+      let m = this.goals.get(o.key);
+      if (!m) {
+        m = this.make(`wl-obj wl-obj-${o.kind}`, OBJECTIVE_ICONS[o.kind]());
+        this.goals.set(o.key, m);
+      }
+      m.seen = true;
+      place(f, renderer, o.pos.x, o.pos.y + OBJECTIVE_HEIGHT[o.kind], o.pos.z, spot);
+      move(m.el, spot.x, spot.y);
+      setClass(m.el, 'wl-offscreen', spot.off);
+      setText(m.dist, `${Math.round(Math.hypot(o.pos.x - f.me.pos.x, o.pos.z - f.me.pos.z))}m`);
+      setText(m.note, o.note);
+    }
+    for (const [key, m] of this.goals) {
+      if (!m.seen) {
+        m.el.remove();
+        this.goals.delete(key);
+      }
+    }
+  }
+
   update(f: HudFrame, renderer: GameRenderer): void {
     this.updatePings(f, renderer);
     this.updateMates(f, renderer);
+    this.updateObjectives(f, renderer);
     this.updateReadings(f, renderer);
   }
 
@@ -203,6 +233,7 @@ export class WorldMarks {
     this.el.textContent = '';
     this.pings.clear();
     this.mates.clear();
+    this.goals.clear();
     this.wakeTags.length = 0;
     this.readings = [];
     this.readingsAt = -1;

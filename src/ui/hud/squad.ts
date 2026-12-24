@@ -3,8 +3,9 @@ import { SPECIALISTS } from '../../config/specialists';
 import { SQUAD, VITALS } from '../../config/tuning';
 import { hdistance } from '../../core/math';
 import type { Actor } from '../../sim/types';
-import { clamp01, h, setClass, setShown, setStyle, setText } from '../dom';
+import { clamp01, clock, h, setClass, setShown, setStyle, setText } from '../dom';
 import { arrowIcon, specialistIcon } from '../icons';
+import { callBacks } from '../match-info';
 import { SegBar } from './status';
 import { actorName, screenBearing } from './types';
 import type { HudFrame } from './types';
@@ -39,6 +40,19 @@ function recentAck(f: HudFrame, id: number): string {
     }
   }
   return text;
+}
+
+/** Where an eliminated squadmate's hopes of coming back stand. */
+function outStatus(f: HudFrame, m: Actor): { status: string; tone: string } {
+  const out = { status: 'Out', tone: 'out' };
+  const log = f.sim.logs.find((l) => l.actor === m.id);
+  if (!log) return out;
+  const call = callBacks(f.sim).find((c) => c.target.id === m.id);
+  if (call) return { status: `Being called back · ${Math.ceil(call.remaining)}s`, tone: 'revive' };
+  if (log.holder === null) return { status: `Out · log on the ground ${clock(log.expiresAt - f.sim.time)}`, tone: 'down' };
+  // While spectating, the fallen squadmate on this panel can be the local player.
+  const whose = m.human ? 'your' : 'their';
+  return { status: log.holder === f.me.id && f.self ? `Out · you have ${whose} log` : `Out · ${actorName(f.sim, log.holder)} has ${whose} log`, tone: 'ack' };
 }
 
 export class SquadPanel {
@@ -114,8 +128,10 @@ export class SquadPanel {
       let status = '';
       let tone = '';
       if (out) {
-        status = 'Out';
-        tone = 'out';
+        ({ status, tone } = outStatus(f, m));
+      } else if (m.dive) {
+        status = m.dive.phase === 'rail' ? 'On the rail' : 'Dropping';
+        tone = 'ack';
       } else if (downed) {
         const left = m.down!.bleed;
         setStyle(row.bleedFill, 'transform', `scaleX(${clamp01(left / SQUAD.bleedTime).toFixed(3)})`);

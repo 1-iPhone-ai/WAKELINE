@@ -2,7 +2,7 @@
  * Small triangle-soup builder used for the merged map, characters, devices and pickups.
  * Faces are flat shaded unless a smooth primitive says otherwise. Colors are linear RGB.
  */
-import { BufferAttribute, BufferGeometry, Color, Matrix3, Matrix4, Vector3 } from 'three';
+import { BufferAttribute, BufferGeometry, Color, CylinderGeometry, Matrix3, Matrix4, Vector3 } from 'three';
 
 export interface P3 {
   x: number;
@@ -249,4 +249,14 @@ export class GeoBuilder {
     g.computeBoundingSphere();
     return g;
   }
+}
+
+/** Open tube whose opacity fades out toward the top (unit height, centred), for beacons. */
+export function fadingTube(): BufferGeometry {
+  const geometry = new CylinderGeometry(0.09, 0.09, 1, 8, 4, true);
+  const position = geometry.getAttribute('position');
+  const colors = new Float32Array(position.count * 4);
+  for (let i = 0; i < position.count; i++) colors.set([1, 1, 1, Math.pow(0.5 - position.getY(i), 1.4)], i * 4);
+  geometry.setAttribute('color', new BufferAttribute(colors, 4));
+  return geometry;
 }

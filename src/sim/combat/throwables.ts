@@ -1,18 +1,38 @@
 /** Fragmentation charges and sight-blocking clouds. */
 import { DT } from '../../config/game';
 import { CLOUD, FRAG } from '../../config/tuning';
-import { clamp, clone, distance, dot, lerpN, vec } from '../../core/math';
+import { addS, clamp, clone, distance, dot, lerpN, vec } from '../../core/math';
 import type { Vec3 } from '../../core/math';
 import { Flag } from '../../world/brush';
-import { bodyHeight } from '../actor';
+import { bodyHeight, eyePos } from '../actor';
 import type { Sim } from '../sim';
 import type { Actor, Throwable } from '../types';
+
+/** Radius of a canister, in flight and as it leaves the hand. */
+const CAN_RADIUS = 0.08;
+
+/**
+ * Where a throw starts: a little ahead of the eye. The canister is swept out there, so it cannot
+ * begin inside a wall (and so ignore it) or already on the far side of one.
+ */
+export function releasePoint(sim: Sim, a: Actor, dir: Vec3): Vec3 {
+  let from = eyePos(a);
+  // The eye eases between stances, so for a few ticks it can sit inside a low ceiling.
+  if (sim.world.overlaps(from, CAN_RADIUS, CAN_RADIUS, Flag.Shot)) from = vec(a.pos.x, a.pos.y + bodyHeight(a) * 0.5, a.pos.z);
+  const hit = sim.world.trace(from, addS(from, dir, 0.45), CAN_RADIUS, CAN_RADIUS, Flag.Shot);
+  return hit.startSolid ? from : hit.point;
+}
 
 function physics(sim: Sim, t: Throwable): void {
   if (t.resting) return;
   t.vel.y -= (t.kind === 'frag' ? FRAG.gravity : CLOUD.gravity) * DT;
   const to = vec(t.pos.x + t.vel.x * DT, t.pos.y + t.vel.y * DT, t.pos.z + t.vel.z * DT);
-  const hit = sim.world.trace(t.pos, to, 0.08, 0.08, Flag.Shot);
+  const hit = sim.world.trace(t.pos, to, CAN_RADIUS, CAN_RADIUS, Flag.Shot);
+  if (hit.startSolid) {
+    // Caught in geometry (a door shut on it): stay put instead of passing through.
+    t.vel = vec();
+    return;
+  }
   if (hit.fraction >= 1) {
     t.pos = to;
     return;
@@ -55,6 +75,8 @@ function explode(sim: Sim, t: Throwable): void {
     sim.damage({ victim: a.id, attacker: t.owner, amount, source: 'frag', part: 'body', pos: chest, from: clone(c) });
   }
   for (const d of sim.devices) {
+    // Like bullets and melee, a frag spares its own squad's gadgets while friendly fire is off.
+    if (d.squad === t.squad && !sim.options.friendlyFire) continue;
     if (distance(c, d.pos) < FRAG.radius * 0.8 && sim.world.lineClear(c, d.pos, Flag.Shot)) {
       d.hp = 0;
       sim.emit({ t: 'device', device: d.id, kind: d.kind, phase: 'destroyed', pos: clone(d.pos), squad: d.squad });

@@ -25,6 +25,8 @@ export interface Waypoint {
 export interface PathOptions {
   /** Only walking, crouching and open doorways (downed actors). */
   walkOnly?: boolean;
+  /** Give up after expanding this many nodes. */
+  maxNodes?: number;
 }
 
 export interface NavGraph {

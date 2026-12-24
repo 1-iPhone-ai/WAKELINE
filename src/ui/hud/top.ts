@@ -4,7 +4,9 @@ import { outsideZone } from '../../sim/zone';
 import type { PingMark } from '../../sim/types';
 import { clock, h, pulse, setClass, setShown, setStyle, setText, svg } from '../dom';
 import { RichText } from '../glyphs';
-import { arrowIcon, crossIcon, pingIcon } from '../icons';
+import { arrowIcon, crossIcon, landingIcon, logIcon, pingIcon, stationIcon } from '../icons';
+import { zoneStatus } from '../match-info';
+import type { Objective } from '../match-info';
 import { screenBearing } from './types';
 import type { HudFrame } from './types';
 
@@ -12,6 +14,7 @@ import type { HudFrame } from './types';
 const WIDTH = 36;
 const EM_PER_DEG = WIDTH / 150;
 const DIRECTIONS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+const OBJECTIVE_ICONS: Record<Objective['kind'], () => SVGSVGElement> = { log: logIcon, station: stationIcon, signal: stationIcon, landing: landingIcon };
 
 interface Mark {
   el: HTMLElement;
@@ -76,6 +79,10 @@ export class Compass {
       const m = this.mark(`a${a.id}:${downed ? 'd' : 'a'}`, () => (downed ? crossIcon() : h('i')), downed ? 'wl-cmark-down' : 'wl-cmark-ally');
       this.place(f, m, a.pos.x, a.pos.z);
     }
+    for (const o of f.objectives) {
+      const m = this.mark(o.key, () => OBJECTIVE_ICONS[o.kind](), `wl-cmark-obj wl-obj-${o.kind}`);
+      this.place(f, m, o.pos.x, o.pos.z);
+    }
     for (const [key, m] of this.pool) {
       if (!m.seen) {
         m.el.remove();
@@ -118,40 +125,30 @@ export class ModeText {
     this.lines = h('ul', 'wl-lines');
   }
 
-  private updateZone(f: HudFrame): void {
-    const z = f.sim.zone;
-    let label = '';
-    let time = '';
-    let closing = false;
-    if (z?.active) {
-      const t = f.sim.time;
-      if (Number.isFinite(z.shrinkStart) && t < z.shrinkStart) {
-        label = 'Salt front closes in';
-        time = clock(z.shrinkStart - t);
-      } else if (Number.isFinite(z.shrinkEnd) && t < z.shrinkEnd && t >= z.shrinkStart) {
-        label = 'Salt front closing';
-        time = clock(z.shrinkEnd - t);
-        closing = true;
-      } else if (z.final) label = 'Final circle';
-      else label = 'Salt front holding';
-    }
+  private updateZone(f: HudFrame, countdown: number | undefined): void {
+    const z = zoneStatus(f.sim.zone, f.sim.time);
+    // Before the first circle is marked there is still a time to plan around.
+    const label = z?.label ?? (countdown !== undefined ? 'Salt front closes in' : '');
+    const seconds = z?.seconds ?? countdown;
     setShown(this.zone, !!label);
     setText(this.zoneLabel, label);
-    setText(this.zoneTime, time);
-    setClass(this.zone, 'wl-closing', closing);
+    setText(this.zoneTime, seconds !== undefined ? clock(seconds) : '');
+    setClass(this.zone, 'wl-closing', !!z?.closing);
   }
 
   update(f: HudFrame): void {
     const hud = f.hud;
     const headline = hud?.headline ?? '';
     this.headline.set(headline, f.glyphs);
-    const timer = hud?.timer;
+    // In Trios the mode's timer is the salt front's own countdown: shown once, on the front's line.
+    const front = f.sim.rules.id === 'trios';
+    const timer = front ? undefined : hud?.timer;
     setText(this.timer, timer === undefined ? '' : clock(timer));
     setShown(this.timer, timer !== undefined);
     setClass(this.timer, 'wl-urgent', timer !== undefined && timer <= 10);
     this.objective.set(hud?.objective ?? '', f.glyphs);
     setShown(this.objective.el, !!hud?.objective);
-    this.updateZone(f);
+    this.updateZone(f, front ? hud?.timer : undefined);
 
     const banner = hud?.banner ?? '';
     setShown(this.banner, !!banner);
@@ -165,7 +162,8 @@ export class ModeText {
       }
     } else if (banner) this.bannerText.set(banner, f.glyphs);
 
-    const lines = hud?.lines ?? [];
+    // While dropping, the drop panel carries these prompts.
+    const lines = f.self && f.me.dive ? [] : hud?.lines ?? [];
     while (this.lineItems.length < lines.length) {
       const item = new RichText(h('li'));
       this.lineItems.push(item);

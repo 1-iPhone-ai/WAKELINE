@@ -41,7 +41,11 @@ export function withWind(m: MeshLambertMaterial, time: { value: number }): MeshL
         '#include <begin_vertex>',
         `#include <begin_vertex>
         {
-          vec3 wp = (modelMatrix * vec4(position, 1.0)).xyz;
+          vec4 local = vec4(position, 1.0);
+          #ifdef USE_BATCHING
+            local = batchingMatrix * local;
+          #endif
+          vec3 wp = (modelMatrix * local).xyz;
           float gust = sin(uTime * 2.1 + wp.x * 1.3 + wp.y * 0.9 + wp.z * 1.1) * 0.13
                      + sin(uTime * 4.3 + wp.y * 3.1 + wp.x * 2.0) * 0.045
                      + sin(uTime * 0.7 + wp.z * 0.4) * 0.07;
@@ -106,8 +110,15 @@ export class MaterialLibrary {
   readonly time = { value: 0 };
   private readonly cache = new Map<Material, ThreeMaterial>();
   private trimMaterial: MeshLambertMaterial | null = null;
+  private farTrimMaterial: MeshLambertMaterial | null = null;
 
   constructor(readonly textures: TextureLibrary) {}
+
+  /** Trim for large maps: pulled forward so strips a few millimetres proud do not flicker far away. */
+  get farTrim(): MeshLambertMaterial {
+    this.farTrimMaterial ??= withGlow(new MeshLambertMaterial({ vertexColors: true, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -4 }));
+    return this.farTrimMaterial;
+  }
 
   /** Untextured vertex-colored surface with emissive accents (trim, props, characters). */
   get trim(): MeshLambertMaterial {
@@ -150,5 +161,7 @@ export class MaterialLibrary {
     this.cache.clear();
     this.trimMaterial?.dispose();
     this.trimMaterial = null;
+    this.farTrimMaterial?.dispose();
+    this.farTrimMaterial = null;
   }
 }

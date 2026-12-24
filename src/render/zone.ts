@@ -22,6 +22,7 @@ export class SaltFront {
         uColor: { value: new Color('#3fbcff') },
         uDeep: { value: new Color('#6a4cff') },
         uStrength: { value: 1 },
+        uWorld: { value: 0 },
       },
       transparent: true,
       depthWrite: false,
@@ -31,9 +32,13 @@ export class SaltFront {
         varying vec2 vUv;
         varying float vHeight;
         varying float vDistance;
+        varying vec2 vPlan;
+        varying float vSide;
         void main() {
           vec4 world = modelMatrix * vec4(position, 1.0);
           vUv = vec2(uv.x * uRadius * 6.2832, position.y);
+          vPlan = world.xz;
+          vSide = smoothstep(0.6, 0.8, abs(position.x));
           vHeight = position.y;
           vDistance = distance(cameraPosition.xz, world.xz);
           gl_Position = projectionMatrix * viewMatrix * world;
@@ -44,12 +49,23 @@ export class SaltFront {
         uniform float uStrength;
         uniform vec3 uColor;
         uniform vec3 uDeep;
+        uniform float uWorld;
         varying vec2 vUv;
         varying float vHeight;
         varying float vDistance;
+        varying vec2 vPlan;
+        varying float vSide;
+        // Small circles wrap the noise round the wall. A circle hundreds of metres across samples it
+        // from the world instead, one projection per heading, so there is no join to see.
+        float veil(vec2 scale, vec2 drift) {
+          if (uWorld < 0.5) return texture2D(uNoise, vUv * scale + drift).r;
+          float alongX = texture2D(uNoise, vec2(vPlan.x, vUv.y) * scale + drift).r;
+          float alongZ = texture2D(uNoise, vec2(vPlan.y, vUv.y) * scale + drift).r;
+          return mix(alongX, alongZ, vSide);
+        }
         void main() {
-          float n1 = texture2D(uNoise, vec2(vUv.x * 0.045 + uTime * 0.015, vUv.y * 0.03 - uTime * 0.06)).r;
-          float n2 = texture2D(uNoise, vec2(vUv.x * 0.17 - uTime * 0.03, vUv.y * 0.08 - uTime * 0.22)).r;
+          float n1 = veil(vec2(0.045, 0.03), vec2(uTime * 0.015, -uTime * 0.06));
+          float n2 = veil(vec2(0.17, 0.08), vec2(-uTime * 0.03, -uTime * 0.22));
           float streak = smoothstep(0.62, 0.86, n1 * 0.55 + n2 * 0.55);
           float crystal = smoothstep(0.78, 0.9, n2) * smoothstep(0.55, 0.8, n1);
           // Far away the veil is denser and its foot wider, so the front still reads across a large map.
@@ -76,8 +92,9 @@ export class SaltFront {
     this.group.add(this.wall);
   }
 
-  setGround(y: number): void {
+  setGround(y: number, wide: boolean): void {
     this.groundY = y;
+    this.material.uniforms.uWorld!.value = wide ? 1 : 0;
   }
 
   update(ctx: FrameContext): void {

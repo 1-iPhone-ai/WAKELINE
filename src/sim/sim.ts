@@ -17,7 +17,7 @@ import type { GameEvent } from './events';
 import type { ModeRules } from './mode';
 import { separateActors, updateMovement } from './movement';
 import { updateDowned } from './squad/downed';
-import { updateInteraction } from './squad/interact';
+import { cycleTarget, updateInteraction } from './squad/interact';
 import { handlePing, handleSay, updatePings } from './squad/ping';
 import { resolveTick } from './squad/resolve';
 import type { Actor, Cloud, Crate, DamageRequest, Device, DoorState, FlightLog, GroundItem, LaunchRail, PingMark, Projectile, Throwable, Wake, Zone } from './types';
@@ -45,6 +45,12 @@ export interface SimMetrics {
   lastContactAt: number;
   thirdParty: number;
   illegalReturns: number;
+  /** Trios: squads still in when each salt-front phase was announced. */
+  squadsByPhase: number[];
+  /** Trios: squads that dropped into a district another squad had already chosen. */
+  contestedDrops: number;
+  /** Trios: seconds until the match was decided (keeps counting until then). */
+  duration: number;
 }
 
 export class Sim {
@@ -73,12 +79,13 @@ export class Sim {
   damageQueue: DamageRequest[] = [];
   /** Events of the last step. */
   events: GameEvent[] = [];
-  /** Squads that have been eliminated. */
+  /** Squads that have been eliminated, in the order they fell, and the tick each fell on. */
   outSquads = new Set<number>();
+  squadOutAt = new Map<number, number>();
   metrics: SimMetrics = {
     wakeCreated: 0, wakeAlliedFollows: 0, wakeEnemyFollows: 0, wakeMissedJumps: 0, revives: 0, returns: 0,
     zoneDeaths: 0, firstPickupAt: null, firstFightAt: null, longestLull: 0, lastContactAt: 0, thirdParty: 0,
-    illegalReturns: 0,
+    illegalReturns: 0, squadsByPhase: [], contestedDrops: 0, duration: 0,
   };
   private nextId = 1;
 
@@ -144,6 +151,7 @@ export class Sim {
         if (this.rules.handleAction?.(this, a, action)) continue;
         if (action.type === 'ping') handlePing(this, a, action.kind);
         else if (action.type === 'say') handleSay(this, a, action.text, action.ping);
+        else if (action.type === 'cycleTarget') cycleTarget(this, a);
         else handleCombatAction(this, a, action);
       }
     }

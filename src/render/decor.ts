@@ -1,14 +1,16 @@
 /**
  * Visual-only map dressing: boxes, pipes, painted chevrons, lamps, saffron sails, turning cloth
- * vanes, cable rollers, water and the riding cables themselves.
+ * vanes, cable rollers, water and the riding cables themselves. On large maps the separate meshes
+ * are folded into a few batches.
  */
 import {
   AdditiveBlending, BoxGeometry, BufferAttribute, BufferGeometry, CylinderGeometry, DoubleSide, Group, Mesh,
   MeshLambertMaterial, PlaneGeometry, Sprite, SpriteMaterial,
 } from 'three';
-import type { Material as ThreeMaterial, Object3D } from 'three';
+import type { BatchedMesh, Material as ThreeMaterial, Object3D } from 'three';
 import type { Material } from '../world/brush';
 import type { Decor, MapDef } from '../world/map';
+import { batchParts, lampField, mergeWorld } from './batching';
 import { GeoBuilder, lin, shade } from './geometry';
 import type { P3 } from './geometry';
 import type { MeshBuckets } from './map-mesh';
@@ -20,6 +22,19 @@ export interface DecorView {
   moving: readonly Object3D[];
   update(time: number): void;
   dispose(): void;
+}
+
+interface Spinner {
+  node: Group | Mesh;
+  axis: 'x' | 'y' | 'z';
+  speed: number;
+  phase: number;
+}
+
+interface Lamp {
+  sprite: Sprite;
+  base: number;
+  phase: number;
 }
 
 /** Colors used where decor reads as a light source. */
@@ -171,14 +186,24 @@ function clothGeometry(
   return g;
 }
 
-export function createDecor(map: MapDef, buckets: MeshBuckets, lib: MaterialLibrary): DecorView {
+export function createDecor(map: MapDef, buckets: MeshBuckets, lib: MaterialLibrary, large = false): DecorView {
   const group = new Group();
   const geometries: BufferGeometry[] = [];
   const materials: ThreeMaterial[] = [];
-  const spinners: { node: Group | Mesh; axis: 'x' | 'y' | 'z'; speed: number; phase: number }[] = [];
-  const lamps: { sprite: Sprite; base: number; phase: number }[] = [];
+  const spinners: Spinner[] = [];
+  const lamps: Lamp[] = [];
   const clothCache = new Map<Material, MeshLambertMaterial>();
+  const spinCache = new Map<Material, MeshLambertMaterial>();
   const navy = lin('#27395a');
+
+  const spinMaterial = (mat: Material): MeshLambertMaterial => {
+    let m = spinCache.get(mat);
+    if (!m) {
+      spinCache.set(mat, (m = new MeshLambertMaterial({ map: lib.textures.get(mat === 'water' ? 'teal' : mat) })));
+      materials.push(m);
+    }
+    return m;
+  };
 
   const clothMaterial = (mat: Material): MeshLambertMaterial => {
     let m = clothCache.get(mat);
@@ -209,8 +234,7 @@ export function createDecor(map: MapDef, buckets: MeshBuckets, lib: MaterialLibr
               ? new BoxGeometry(d.size.x, d.size.y, d.size.z)
               : new CylinderGeometry(d.size.x / 2, d.size.x / 2, d.size.y, 16),
           );
-          const mesh = new Mesh(geo, new MeshLambertMaterial({ map: lib.textures.get(d.mat === 'water' ? 'teal' : d.mat) }));
-          materials.push(mesh.material as MeshLambertMaterial);
+          const mesh = new Mesh(geo, spinMaterial(d.mat));
           mesh.position.set(d.pos.x, d.pos.y, d.pos.z);
           mesh.rotation.y = yaw;
           mesh.castShadow = true;
@@ -360,7 +384,7 @@ export function createDecor(map: MapDef, buckets: MeshBuckets, lib: MaterialLibr
     }
   }
 
-  return {
+  const view: DecorView = {
     group,
     moving: spinners.map((s) => s.node),
     update(time) {
@@ -373,6 +397,82 @@ export function createDecor(map: MapDef, buckets: MeshBuckets, lib: MaterialLibr
     dispose() {
       for (const g of geometries) g.dispose();
       for (const m of materials) m.dispose();
+    },
+  };
+  return large ? fold(view, spinners, lamps, lib) : view;
+}
+
+/**
+ * Large maps have hundreds of sails, rotors and lamps, each a draw call of its own. Fold them into
+ * one batch per material (turning parts apart, so static shadows can leave them out), one sheet of
+ * water and one field of lamp glows.
+ */
+function fold(view: DecorView, spinners: readonly Spinner[], lamps: readonly Lamp[], lib: MaterialLibrary): DecorView {
+  const group = view.group;
+  group.updateMatrixWorld(true);
+  const turning = new Set<Object3D>();
+  for (const s of spinners) s.node.traverse((o) => turning.add(o));
+  const meshes: Mesh[] = [];
+  group.traverse((o) => {
+    if (o instanceof Mesh) meshes.push(o);
+  });
+  const water = lib.get('water');
+  const still: Mesh[] = [];
+  const sets = new Map<string, Mesh[]>();
+  for (const m of meshes) {
+    const material = m.material as ThreeMaterial;
+    if (material === water) {
+      still.push(m);
+      continue;
+    }
+    // Shadow flags are per batch, so they are part of what may share one.
+    const key = `${material.id}:${turning.has(m) ? 1 : 0}:${m.castShadow ? 1 : 0}:${m.receiveShadow ? 1 : 0}`;
+    const set = sets.get(key);
+    if (set) set.push(m);
+    else sets.set(key, [m]);
+  }
+
+  const batches: BatchedMesh[] = [];
+  const rotating: { batch: BatchedMesh; ids: number[]; parts: Mesh[] }[] = [];
+  for (const parts of sets.values()) {
+    const first = parts[0]!;
+    const { mesh, ids } = batchParts(parts.map((m) => ({ geometry: m.geometry, matrix: m.matrixWorld })), first.material as ThreeMaterial);
+    mesh.castShadow = first.castShadow;
+    mesh.receiveShadow = first.receiveShadow;
+    batches.push(mesh);
+    if (turning.has(first)) rotating.push({ batch: mesh, ids, parts });
+  }
+  const sheet = still.length ? new Mesh(mergeWorld(still), water) : null;
+  if (sheet) sheet.renderOrder = 1;
+  const glows = lampField(lamps.map((l) => ({
+    x: l.sprite.position.x, y: l.sprite.position.y, z: l.sprite.position.z, color: l.sprite.material.color, size: l.base, phase: l.phase,
+  })), lib.textures.get('soft'));
+
+  // Turning meshes stay, hidden, to carry the transforms that are copied into their batch.
+  for (const m of meshes) {
+    if (turning.has(m)) m.visible = false;
+    else m.removeFromParent();
+  }
+  for (const l of lamps) l.sprite.removeFromParent();
+  group.add(...batches, glows.mesh);
+  if (sheet) group.add(sheet);
+
+  return {
+    group,
+    moving: rotating.map((r) => r.batch),
+    update(time) {
+      for (const s of spinners) {
+        s.node.rotation[s.axis] = s.phase + time * s.speed;
+        s.node.updateMatrixWorld(true);
+      }
+      for (const r of rotating) r.parts.forEach((m, i) => r.batch.setMatrixAt(r.ids[i]!, m.matrixWorld));
+      glows.update(time);
+    },
+    dispose() {
+      for (const b of batches) b.dispose();
+      sheet?.geometry.dispose();
+      glows.dispose();
+      view.dispose();
     },
   };
 }

@@ -30,12 +30,18 @@ import type { TextureLibrary } from './textures';
 
 const p = (x: number, y: number, z: number) => ({ x, y, z });
 const BAD = '#ff5a45';
+/** Opacity of a live sensor's range marker, and the seconds its idle pulse takes to reach it. */
+const SENSOR_EDGE = 0.22;
+const SENSOR_SWEEP = 2.2;
 
 interface DeviceView {
   group: Group;
   spinner: Mesh | null;
   ring: Mesh | null;
   ringMaterial: MeshBasicMaterial | null;
+  /** A sensor's pulse, running out to its range marker. */
+  sweep: Mesh | null;
+  sweepMaterial: MeshBasicMaterial | null;
   filament: Mesh | null;
   born: number;
   seen: boolean;
@@ -90,6 +96,21 @@ function sensorModel(color: string): BufferGeometry {
   g.cylinder(p(0, 0.02, 0), p(0, 0.055, 0), 0.09, 0.09, 12, c, 1);
   g.cylinder(p(0, 0.16, 0), p(0, 0.5, 0), 0.007, 0.004, 4, navy);
   g.ellipsoid(0, 0.52, 0, 0.03, 0.03, 0.03, c, 1, 8, 5);
+  return g.build({ glow: true });
+}
+
+/** A sensor's listening head: two vanes on a bar, turning about the antenna. */
+function sensorEars(color: string): BufferGeometry {
+  const g = new GeoBuilder();
+  const c = lin(color);
+  g.cylinder(p(-0.15, 0, 0), p(0.15, 0, 0), 0.007, 0.007, 4, lin('#27395c'));
+  for (const side of [-1, 1]) {
+    // Swept back a little, and wound both ways so each vane shows from either face.
+    const x = side * 0.15;
+    const back = x + side * 0.035;
+    g.quad(p(x, -0.06, -0.045), p(x, 0.06, -0.045), p(back, 0.06, 0.045), p(back, -0.06, 0.045), c, 0.9);
+    g.quad(p(back, -0.06, 0.045), p(back, 0.06, 0.045), p(x, 0.06, -0.045), p(x, -0.06, -0.045), c, 0.9);
+  }
   return g.build({ glow: true });
 }
 
@@ -153,6 +174,7 @@ export class Devices {
   private readonly views = new Map<number, DeviceView>();
   private readonly geometries = new Map<string, BufferGeometry[]>();
   private readonly ringGeo = ringGeometry(0.94);
+  private readonly edgeGeo = ringGeometry(0.975);
   private readonly discGeo = new CircleGeometry(1, 40).rotateX(-Math.PI / 2);
   private readonly filamentGeo = new BoxGeometry(1, 0.014, 0.014);
   private readonly tubeGeo = new CylinderGeometry(1, 1, 1, 6, 1, true);
@@ -216,6 +238,7 @@ export class Devices {
   private drop(v: DeviceView): void {
     this.group.remove(v.group);
     v.ringMaterial?.dispose();
+    v.sweepMaterial?.dispose();
     if (v.filament) {
       const m = v.filament.material as ShaderMaterial;
       this.threadMaterials.splice(this.threadMaterials.indexOf(m), 1);
@@ -232,23 +255,31 @@ export class Devices {
   private create(d: Device, color: string, mine: boolean, time: number): DeviceView {
     const group = new Group();
     group.position.set(d.pos.x, d.pos.y, d.pos.z);
-    const v: DeviceView = { group, spinner: null, ring: null, ringMaterial: null, filament: null, born: time, seen: true, pulseAt: -10 };
+    const v: DeviceView = {
+      group, spinner: null, ring: null, ringMaterial: null, sweep: null, sweepMaterial: null, filament: null,
+      born: time, seen: true, pulseAt: -10,
+    };
     const addMesh = (geometry: BufferGeometry, parent: Group = group): Mesh => {
       const mesh = new Mesh(geometry, this.trim);
       mesh.castShadow = true;
       parent.add(mesh);
       return mesh;
     };
-    const addRing = (radius: number, y: number, opacity: number): void => {
-      v.ringMaterial = new MeshBasicMaterial({
+    /** A flat ring on the ground, depth tested: walls hide it like anything else. */
+    const ringMesh = (radius: number, y: number, opacity: number, geometry = this.ringGeo): [Mesh, MeshBasicMaterial] => {
+      const material = new MeshBasicMaterial({
         color, transparent: true, opacity, depthWrite: false, side: DoubleSide, polygonOffset: true,
         polygonOffsetFactor: -2, polygonOffsetUnits: -2,
       });
-      v.ring = new Mesh(this.ringGeo, v.ringMaterial);
-      v.ring.position.y = y;
-      v.ring.scale.set(radius, 1, radius);
-      v.ring.renderOrder = 2;
-      group.add(v.ring);
+      const mesh = new Mesh(geometry, material);
+      mesh.position.y = y;
+      mesh.scale.set(radius, 1, radius);
+      mesh.renderOrder = 2;
+      group.add(mesh);
+      return [mesh, material];
+    };
+    const addRing = (radius: number, y: number, opacity: number, geometry?: BufferGeometry): void => {
+      [v.ring, v.ringMaterial] = ringMesh(radius, y, opacity, geometry);
     };
     if (d.kind === 'spindle') {
       const [base, rotor] = this.model(`spindle:${color}`, () => spindleBase(color));
@@ -258,7 +289,10 @@ export class Devices {
       addRing(ABILITY.spindleRadius, -0.47, 0.6);
     } else if (d.kind === 'sensor') {
       addMesh(this.model(`sensor:${color}`, () => [sensorModel(color)])[0]!);
-      addRing(ABILITY.sensorRadius, -0.22, 0);
+      v.spinner = addMesh(this.model(`ears:${color}`, () => [sensorEars(color)])[0]!);
+      v.spinner.position.y = 0.38;
+      addRing(ABILITY.sensorRadius, -0.22, SENSOR_EDGE, this.edgeGeo);
+      [v.sweep, v.sweepMaterial] = ringMesh(ABILITY.sensorRadius, -0.215, 0);
     } else if (d.kind === 'thread') {
       const stake = this.model(`stake:${color}`, () => [stakeModel(color)])[0]!;
       addMesh(stake);
@@ -444,9 +478,11 @@ export class Devices {
         this.landing = predictLanding(sim, me);
       }
       const l = this.landing;
-      if (l && !me.move.grounded) {
-        this.ring(l.x, l.y, l.z, 0.5, color, 0.75);
-        this.ring(l.x, l.y, l.z, 0.16, color, 0.55, true);
+      if (l) {
+        // Fainter while the jump is still only being lined up.
+        const k = me.move.grounded ? 0.45 : 1;
+        this.ring(l.x, l.y, l.z, 0.5, color, 0.75 * k);
+        this.ring(l.x, l.y, l.z, 0.16, color, 0.55 * k, true);
       }
     } else if (me.specialist === 'spool') {
       if (ctx.time - this.safeAt > 0.3 || ctx.time < this.safeAt) {
@@ -525,12 +561,19 @@ export class Devices {
           });
         }
       } else if (d.kind === 'sensor') {
-        const t = (time - v.pulseAt) / 0.8;
-        if (t < 1 && mine) {
-          v.ring!.visible = true;
-          v.ring!.scale.set(ABILITY.sensorRadius * t, 1, ABILITY.sensorRadius * t);
-          v.ringMaterial!.opacity = (1 - t) * 0.6;
-        } else v.ring!.visible = false;
+        // Live for everyone to see: the head turns and the edge of its hearing is marked.
+        v.spinner!.rotation.y = time * 3.2 + d.id;
+        const strong = ctx.settings.access.highContrast ? 1.5 : 1;
+        v.ringMaterial!.opacity = (SENSOR_EDGE + Math.sin(time * 4 + d.id) * 0.04) * strong;
+        // A slow pulse runs out to that edge. Only the owner is told when something was heard,
+        // by a quicker, brighter one.
+        const heard = mine ? (time - v.pulseAt) / 0.8 : 1;
+        const alert = heard >= 0 && heard < 1;
+        const t = alert ? heard : ((time + d.id * 0.41) / SENSOR_SWEEP) % 1;
+        const reach = ABILITY.sensorRadius * Math.max(0.02, t);
+        v.sweep!.visible = alert || !ctx.settings.access.reducedMotion;
+        v.sweep!.scale.set(reach, 1, reach);
+        v.sweepMaterial!.opacity = (1 - t) * (alert ? 0.7 : 0.28) * strong;
         if (mine) {
           for (let i = 0; i < d.footprints.length && prints < PRINTS; i++) {
             const f = d.footprints[i]!;
@@ -612,7 +655,7 @@ export class Devices {
     this.geometries.clear();
     for (const r of this.guideRings) r.material.dispose();
     for (const l of this.guideLines) l.material.dispose();
-    for (const g of [this.ringGeo, this.discGeo, this.filamentGeo, this.tubeGeo, this.printGeo, this.dotGeo]) g.dispose();
+    for (const g of [this.ringGeo, this.edgeGeo, this.discGeo, this.filamentGeo, this.tubeGeo, this.printGeo, this.dotGeo]) g.dispose();
     this.printMaterial.dispose();
     this.dotMaterial.dispose();
     this.prints.dispose();

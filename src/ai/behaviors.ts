@@ -3,6 +3,7 @@
  * picture and the public rules such as the salt front), scores the situation, and the winner
  * proposes a plan. Later modes can add looting or returns as further entries.
  */
+import { WEAPONS } from '../config/weapons';
 import type { Vec3 } from '../core/math';
 import { clone, distance, flatForward, flatRight, hdir, hdistance, lerp, vec } from '../core/math';
 import type { Rng } from '../core/rng';
@@ -13,7 +14,7 @@ import { bestConsumable } from '../sim/combat/weapons';
 import type { Sim } from '../sim/sim';
 import { inReviveReach } from '../sim/squad/interact';
 import type { Actor, Circle } from '../sim/types';
-import { PREFERRED_RANGE } from './combat';
+import { EFFECTIVE_RANGE, PREFERRED_RANGE } from './combat';
 import { canPlace, chokeAnchors, groundToward, ready, throwSolution, towPlan } from './kit';
 import type { CastKind } from './kit';
 import { viewArc } from './perception';
@@ -21,6 +22,9 @@ import type { Contact, Perception } from './perception';
 import type { Profile } from './profile';
 import type { Role, Squad } from './squad';
 import * as T from './tactics';
+import { gift } from './trios/gear';
+import type { Stash } from './trios/stash';
+import type { Use } from './trios/use';
 
 export interface CastRequest {
   kind: CastKind;
@@ -49,6 +53,8 @@ export interface Plan {
   /** May slide-jump a wake for the squad on the way. */
   launch: boolean;
   cast: CastRequest | null;
+  /** Trios: something to take or work once in reach. */
+  use: Use | null;
 }
 
 export interface Memory {
@@ -65,6 +71,8 @@ export interface Memory {
   clearSince: number;
   /** Last time a revive was abandoned to fight. */
   brokeOffAt: number;
+  /** Trios: the salt-front phase this bot has set off inward for, until it is inside the circle. */
+  rotating: number;
 }
 
 export interface Ctx {
@@ -86,6 +94,12 @@ export interface Ctx {
   zone: Circle | null;
   /** Shared per-tick allowance for position searches. */
   spend(): boolean;
+  /** Trios: supplies this bot knows of. */
+  stash: Stash;
+  /** No progress toward the last destination for a few seconds. */
+  stalled: boolean;
+  /** Could a walk from here ever arrive? */
+  reachable(p: Vec3): boolean;
 }
 
 export interface Behavior {
@@ -94,12 +108,14 @@ export interface Behavior {
   plan(c: Ctx): Plan;
 }
 
-const plan = (goal: string, why: string, p: Partial<Plan> = {}): Plan => ({
+export const plan = (goal: string, why: string, p: Partial<Plan> = {}): Plan => ({
   goal, why, dest: null, stop: 0.6, sprint: false, crouch: false, look: null, fire: true, strafe: false,
-  heal: false, revive: null, guard: false, holster: false, launch: false, cast: null, ...p,
+  heal: false, revive: null, guard: false, holster: false, launch: false, cast: null, use: null, ...p,
 });
 
 const hp = (a: Actor): number => a.health + a.shield;
+/** Trios is played over a big map with loot: a few judgements differ from the arena modes. */
+const trios = (c: Ctx): boolean => c.sim.rules.id === 'trios';
 const head = (p: Vec3): Vec3 => T.up(p, 1.4);
 const opts = (c: Ctx): T.SpotOptions => ({ others: c.crowd, zone: c.zone, rng: c.rng });
 const gunRange = (a: Actor): number => {
@@ -188,15 +204,27 @@ const zone: Behavior = {
     const z = c.sim.zone;
     if (!z?.active || c.me.life !== 'alive') return 0;
     if (T.outside(z.current, c.me.pos, 0.5)) return 900;
-    if (z.shrinkStart === Infinity || !T.outside(z.next, c.me.pos, 1.5)) return 0;
-    const travel = (Math.hypot(c.me.pos.x - z.next.x, c.me.pos.z - z.next.z) - z.next.r) / 5.5;
-    return z.shrinkStart - c.sim.time < travel + 7 ? 650 : 0;
+    if (z.shrinkStart === Infinity || !T.outside(z.next, c.me.pos, 1.5)) {
+      c.memory.rotating = 0;
+      return 0;
+    }
+    const over = Math.hypot(c.me.pos.x - z.next.x, c.me.pos.z - z.next.z) - z.next.r;
+    const left = z.shrinkStart - c.sim.time;
+    if (!trios(c)) return left < over / 5.5 + 7 ? 650 : 0;
+    // A long way round streets and channels: leave in good time, and drift early while it is quiet.
+    const travel = (over * 1.3 + 10) / 5.5;
+    if (left < travel + 12) return 650;
+    // Once set off, carry on to the circle: turning back for supplies would only repeat the trip.
+    if (travel > 8) c.memory.rotating = z.phase;
+    return c.memory.rotating === z.phase ? 340 : 0;
   },
   plan(c) {
     const z = c.sim.zone!;
     const circle = z.next.r > 1 ? z.next : z.current;
-    const p = T.into(circle, c.me.pos, Math.min(4, circle.r * 0.4));
-    const dest = T.footingIn(c.sim, circle, p, [c.me.pos.y, c.squad.home.y]) ?? p;
+    let p = T.into(circle, c.me.pos, Math.min(trios(c) ? 25 : 4, circle.r * 0.4));
+    // Stuck on the way: aim for a different part of the circle.
+    if (c.stalled) p = T.into(circle, vec(circle.x + (p.z - circle.z), p.y, circle.z - (p.x - circle.x)), 2);
+    const dest = T.footingIn(c.sim, circle, p, trios(c) ? [c.me.pos.y, 0.5, 3] : [c.me.pos.y, c.squad.home.y]) ?? p;
     const why = T.outside(z.current, c.me.pos, 0.5) ? 'outside the salt front: moving in' : 'rotating before the front closes';
     return plan('zone', why, { dest, stop: 1, sprint: true, look: c.threats[0] ? head(c.threats[0].pos) : null, launch: true });
   },
@@ -314,12 +342,22 @@ const coverRescue: Behavior = {
   },
 };
 
+/** Two or more extra hostiles close by: a third party has walked in, or the squad is down to one. */
+function outnumbered(c: Ctx): boolean {
+  const foes = c.threats.filter((t) => c.sim.time - t.updatedAt < 4 && hdistance(c.me.pos, t.pos) < 40).length;
+  const friends = 1 + c.allies.filter((a) => a.life === 'alive' && hdistance(c.me.pos, a.pos) < 30).length;
+  return foes >= friends + 2;
+}
+
 const survive: Behavior = {
   goal: 'survive',
   score(c) {
     if (c.me.life !== 'alive' || !underThreat(c)) return 0;
     const h = hp(c.me);
+    // Trios: with nothing to patch up with and nobody actually on us, hiding achieves nothing.
+    if (trios(c) && !bestConsumable(c.me) && c.sim.time - c.me.lastHurtAt > 6 && !c.threats.some((t) => t.visible)) return 0;
     if (h < 45) return 640;
+    if (trios(c) && h < 130 && outnumbered(c)) return 540;
     if (h < 85 && bestConsumable(c.me)) return 560;
     return c.me.weapons.every((w) => !w || w.ammo === 0) ? 520 : 0;
   },
@@ -355,6 +393,11 @@ const order: Behavior = {
   score(c) {
     const o = c.squad.order;
     if (!o || c.me.life !== 'alive' || o.until <= c.sim.time || o.rejected.has(c.me.id) || o.author === c.me.id) return 0;
+    if (o.kind === 'ammo') {
+      // Only worth walking over with something to hand them.
+      const asker = c.sim.actor(o.author);
+      return asker?.life === 'alive' && gift(c.me, asker) !== null ? 560 : 0;
+    }
     return 560;
   },
   plan(c) {
@@ -375,10 +418,12 @@ const order: Behavior = {
           : spot(c, 'order', o.pos, 8, () => T.standPoint(sim, o.pos.x + c.rng.range(-3, 3), o.pos.y, o.pos.z + c.rng.range(-3, 3)));
         return plan('order', why, { dest: p ?? o.pos, stop: 1.2, sprint: hdistance(me.pos, o.pos) > 10, crouch: !th, look: watch, strafe: !!th });
       }
+      case 'ammo':
       case 'regroup': {
         const author = sim.actor(o.author);
         const at = author && author.life !== 'out' ? author.pos : o.pos;
-        return plan('order', 'your call: regrouping on you', { dest: clone(at), stop: 3, sprint: true, look: watch });
+        const what = o.kind === 'ammo' ? 'your call: bringing you supplies' : 'your call: regrouping on you';
+        return plan('order', what, { dest: clone(at), stop: o.kind === 'ammo' ? 1.8 : 3, sprint: true, look: watch });
       }
       case 'danger': {
         // Keep a respectful distance and watch the spot.
@@ -427,12 +472,30 @@ function gadget(c: Ctx, t: Contact, role: Role): CastRequest | null {
   return null;
 }
 
+/** The longest range any loaded gun in hand is good for. */
+const longest = (a: Actor): number =>
+  Math.max(0, ...a.weapons.map((w) => (w && w.ammo + a.ammo[WEAPONS[w.id].ammo] > 0 ? EFFECTIVE_RANGE[w.id] : 0)));
+
+/** Trios: someone is shooting at us or ours, so the fight is already on. */
+export const provoked = (sim: Sim, me: Actor, allies: readonly Actor[]): boolean =>
+  sim.time - me.lastHurtAt < 5 || allies.some((a) => a.life === 'downed' || sim.time - a.lastHurtAt < 4);
+
+/** How near an enemy has to be before a fight nobody started is worth picking. */
+const PICK_FIGHT = 32;
+
 const engage: Behavior = {
   goal: 'engage',
   score(c) {
     const t = c.threats[0];
     if (c.me.life !== 'alive' || !t) return 0;
     if (!t.visible && c.sim.time - t.updatedAt > 7) return 0;
+    if (trios(c)) {
+      // With five other squads about, fights on the doorstep are taken; the rest are left alone.
+      const d = hdistance(c.me.pos, t.pos);
+      if (!provoked(c.sim, c.me, c.allies)) {
+        if (d > Math.min(PICK_FIGHT, longest(c.me))) return 0;
+      } else if (d > (t.visible ? 90 : 60)) return 0;
+    }
     if (t.visible && hdistance(c.me.pos, t.pos) < 8) return 760;
     return t.visible ? 480 : 400;
   },
@@ -476,7 +539,8 @@ const recover: Behavior = {
     const { me } = c;
     if (me.life !== 'alive' || underThreat(c)) return 0;
     if (me.heal) return 320;
-    return (me.shield < 50 || me.health < 75) && bestConsumable(me) ? 300 : 0;
+    const low = trios(c) ? Math.max(50, me.maxShield - 30) : 50;
+    return (me.shield < low || me.health < 75) && bestConsumable(me) ? 300 : 0;
   },
   plan(c) {
     const { me, sim } = c;
@@ -493,7 +557,7 @@ const search: Behavior = {
   goal: 'search',
   score(c) {
     if (c.me.life !== 'alive') return 0;
-    if (c.threats.length) return 200;
+    if (c.threats.length && !(trios(c) && hdistance(c.me.pos, c.threats[0]!.pos) > (provoked(c.sim, c.me, c.allies) ? 60 : PICK_FIGHT))) return 200;
     return c.senses.noise && c.sim.time - c.senses.noiseAt < 5 && hdistance(c.me.pos, c.senses.noise) < 45 ? 180 : 0;
   },
   plan(c) {
@@ -505,7 +569,7 @@ const search: Behavior = {
 };
 
 /** The player if standing, else the steadiest bot: where stragglers return to. */
-function anchor(c: Ctx): Actor {
+export function anchor(c: Ctx): Actor {
   const human = c.allies.find((a) => a.human && a.life === 'alive');
   if (human) return human;
   let lead = c.me;
@@ -518,7 +582,11 @@ const regroup: Behavior = {
   score(c) {
     if (c.me.life !== 'alive') return 0;
     const lead = anchor(c);
-    return lead !== c.me && hdistance(c.me.pos, lead.pos) > 28 ? 220 : 0;
+    if (lead === c.me) return 0;
+    const d = hdistance(c.me.pos, lead.pos);
+    // In Trios the squad does not fight its own war while the player walks off.
+    if (trios(c) && lead.human && d > 60 && c.threats.every((t) => hdistance(c.me.pos, t.pos) > 25)) return 500;
+    return d > 28 ? 220 : 0;
   },
   plan(c) {
     const lead = anchor(c);

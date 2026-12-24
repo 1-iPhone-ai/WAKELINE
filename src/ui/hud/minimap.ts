@@ -99,19 +99,45 @@ export class Minimap {
       g.restore();
     }
 
-    for (const a of f.sim.actors) {
-      if (a.squad !== me.squad || a.id === me.id || a.life === 'out') continue;
-      // Keep squadmates on the rim when they are beyond the map's edge.
-      let dx = a.pos.x - me.pos.x;
-      let dz = a.pos.z - me.pos.z;
+    // Squadmates and objectives stay on the rim when they are beyond the map's edge.
+    const rim = SPAN / 2 - 3;
+    const pin = (x: number, z: number) => {
+      let dx = x - me.pos.x;
+      let dz = z - me.pos.z;
       const d = Math.hypot(dx, dz);
-      const rim = SPAN / 2 - 3;
       if (d > rim) {
         dx *= rim / d;
         dz *= rim / d;
       }
-      g.save();
       g.translate(me.pos.x + dx, me.pos.z + dz);
+    };
+
+    for (const o of f.objectives) {
+      const r = 4.5 / k;
+      g.save();
+      pin(o.pos.x, o.pos.z);
+      g.rotate(-f.view.yaw);
+      g.beginPath();
+      if (o.kind === 'station' || o.kind === 'signal') g.arc(0, 0, r, 0, Math.PI * 2);
+      else {
+        g.moveTo(0, -r * 1.2);
+        g.lineTo(r, 0);
+        g.lineTo(0, r * 1.2);
+        g.lineTo(-r, 0);
+        g.closePath();
+      }
+      g.strokeStyle = 'rgba(0,0,0,.8)';
+      g.lineWidth = 2.5 / k;
+      g.stroke();
+      g.fillStyle = o.kind === 'log' ? '#ff8a2a' : o.kind === 'landing' ? '#38e0c0' : '#ffb83d';
+      g.fill();
+      g.restore();
+    }
+
+    for (const a of f.sim.actors) {
+      if (a.squad !== me.squad || a.id === me.id || a.life === 'out') continue;
+      g.save();
+      pin(a.pos.x, a.pos.z);
       if (a.life === 'downed') {
         g.rotate(-f.view.yaw);
         g.fillStyle = '#ff5a4f';

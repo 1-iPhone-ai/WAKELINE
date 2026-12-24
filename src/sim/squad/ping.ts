@@ -3,7 +3,7 @@
  * last-known location once sight breaks. Allowed while downed, rate limited.
  */
 import { PING } from '../../config/tuning';
-import { addS, clone, distance, dot, forwardFromAngles, normalize, sub, vec } from '../../core/math';
+import { addS, clone, DEG, distance, dot, forwardFromAngles, normalize, pitchFromDir, sub, vec, wrapAngle, yawFromDir } from '../../core/math';
 import type { Vec3 } from '../../core/math';
 import { Flag } from '../../world/brush';
 import { eyePos } from '../actor';
@@ -15,6 +15,21 @@ import type { Actor, PingMark, PingMarkKind } from '../types';
 
 const ANGLE_ENEMY = Math.cos((5 * Math.PI) / 180);
 const ANGLE_ALLY = Math.cos((9 * Math.PI) / 180);
+
+/** A contact stays live only while a squadmate is looking: about the widest the camera can show. */
+const VIEW_YAW = 62 * DEG;
+const VIEW_PITCH = 50 * DEG;
+/** Bots also catch what is near their shoulder, as their own perception does. */
+const SHOULDER_YAW = 100 * DEG;
+const SHOULDER_RANGE = 18;
+
+/** Is `p` in front of this actor's eyes? Cover and cloud are checked separately. */
+function looking(m: Actor, p: Vec3): boolean {
+  const d = sub(p, eyePos(m));
+  const off = Math.abs(wrapAngle(yawFromDir(d) - m.yaw - m.recoilYaw));
+  if (off <= VIEW_YAW && Math.abs(pitchFromDir(d) - m.pitch - m.recoilPitch) <= VIEW_PITCH) return true;
+  return !m.human && off <= SHOULDER_YAW && Math.hypot(d.x, d.z) <= SHOULDER_RANGE;
+}
 
 function rateLimited(sim: Sim, a: Actor): boolean {
   a.pingTimes = a.pingTimes.filter((t) => sim.time - t < PING.burstWindow);
@@ -63,10 +78,16 @@ function contextual(sim: Sim, a: Actor): Context {
 
 export function handlePing(sim: Sim, a: Actor, kind: PingKind): PingMark | null {
   if (a.life === 'out') return null;
-  // A double-tap danger call replaces the mark the first tap just made.
-  const replacing = kind === 'danger';
-  if (!replacing && rateLimited(sim, a)) return null;
-  a.pingTimes.push(sim.time);
+  // A double-tap danger call replaces the mark the first tap just made. Only that upgrade is free.
+  const tapped =
+    kind === 'danger'
+      ? sim.pings.filter((p) => p.author === a.id && p.kind !== 'danger' && sim.time - p.born <= PING.doubleTapWindow + 0.1).pop()
+      : undefined;
+  if (tapped) sim.pings = sim.pings.filter((p) => p !== tapped);
+  else {
+    if (rateLimited(sim, a)) return null;
+    a.pingTimes.push(sim.time);
+  }
   let ctx: Context;
   if (kind === 'auto' || kind === 'danger') {
     ctx = contextual(sim, a);
@@ -80,7 +101,6 @@ export function handlePing(sim: Sim, a: Actor, kind: PingKind): PingMark | null 
     const c = contextual(sim, a);
     ctx = { kind, pos: c.pos, target: c.target };
   }
-  if (replacing) sim.pings = sim.pings.filter((p) => !(p.author === a.id && sim.time - p.born <= PING.doubleTapWindow + 0.1));
   // One movement/command mark per author at a time.
   if (ctx.kind !== 'enemy' && ctx.kind !== 'item') {
     sim.pings = sim.pings.filter((p) => !(p.author === a.id && p.kind !== 'enemy' && p.kind !== 'item'));
@@ -118,7 +138,11 @@ export function updatePings(sim: Sim): void {
       const t = p.target !== null ? sim.actor(p.target) : undefined;
       const seen =
         !!t && t.life !== 'out' &&
-        sim.actors.some((m) => m.squad === p.squad && m.life === 'alive' && distance(m.pos, t.pos) < 120 && sightClear(sim, eyePos(m), chestPos(t)));
+        sim.actors.some(
+          (m) =>
+            m.squad === p.squad && m.life === 'alive' && distance(m.pos, t.pos) < 120 && looking(m, chestPos(t)) &&
+            sightClear(sim, eyePos(m), chestPos(t)),
+        );
       if (seen) p.pos = clone(t!.pos);
       else p.lastKnown = true;
     }

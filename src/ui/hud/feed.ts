@@ -1,10 +1,12 @@
 /** Short, readable squad news: marks, callouts, downs, returns and pickups. */
 import { CONSUMABLES } from '../../config/tuning';
 import { WEAPONS } from '../../config/weapons';
+import { hdistance } from '../../core/math';
 import type { GameEvent } from '../../sim/events';
 import type { Item, PingMarkKind } from '../../sim/types';
 import { h, pulse, setClass, svg } from '../dom';
-import { crossIcon, pingIcon } from '../icons';
+import { crossIcon, logIcon, pingIcon, stationIcon } from '../icons';
+import { SIGNAL_RANGE } from '../match-info';
 import { colorOf, whoName } from './types';
 import type { HudFrame } from './types';
 
@@ -59,6 +61,8 @@ export class Feed {
   private line(f: HudFrame, e: GameEvent): Line | null {
     const me = f.me;
     const mine = (id: number | null) => id !== null && f.sim.actor(id)?.squad === me.squad;
+    /** The local player, even while the camera follows somebody else. */
+    const local = (id: number) => !!f.sim.actor(id)?.human;
     const color = colorOf(f, me.squad);
     switch (e.t) {
       case 'ping': {
@@ -71,26 +75,40 @@ export class Feed {
         if (e.squad !== me.squad || e.actor === me.id) return null;
         return { text: `${whoName(f, e.actor)}: ${e.text}`, color };
       case 'down': {
-        if (e.victim === me.id) return { text: e.attacker === null ? 'You went down' : `${whoName(f, e.attacker)} downed you`, icon: crossIcon(), tone: 'bad' };
+        if (local(e.victim)) return { text: e.attacker === null ? 'You went down' : `${whoName(f, e.attacker)} downed you`, icon: crossIcon(), tone: 'bad' };
         if (mine(e.victim)) return { text: `${whoName(f, e.victim)} is down`, icon: crossIcon(), tone: 'bad' };
         if (e.attacker !== me.id && mine(e.attacker)) return { text: `${whoName(f, e.attacker!)} downed ${whoName(f, e.victim)}`, tone: 'good', color };
         return null;
       }
       case 'elim': {
-        if (e.victim === me.id) return { text: 'You were eliminated', icon: crossIcon(), tone: 'bad' };
-        if (mine(e.victim)) return { text: `${whoName(f, e.victim)} was eliminated`, icon: crossIcon(), tone: 'bad' };
+        if (local(e.victim)) return { text: 'You were eliminated', icon: crossIcon(), tone: 'bad' };
+        if (mine(e.victim)) {
+          const log = f.sim.logs.some((l) => l.actor === e.victim);
+          return { text: `${whoName(f, e.victim)} was eliminated${log ? ' · recover their flight log' : ''}`, icon: log ? logIcon() : crossIcon(), tone: 'bad' };
+        }
         if (e.attacker !== me.id && mine(e.attacker)) return { text: `${whoName(f, e.attacker!)} eliminated ${whoName(f, e.victim)}`, tone: 'good', color };
         return null;
       }
       case 'revived':
         if (!mine(e.actor)) return null;
-        return { text: `${whoName(f, e.by)} revived ${e.actor === me.id ? 'you' : whoName(f, e.actor)}`, tone: 'good', color };
+        return { text: `${whoName(f, e.by)} revived ${local(e.actor) ? 'you' : whoName(f, e.actor)}`, tone: 'good', color };
       case 'returned':
         if (!mine(e.actor)) return null;
-        return { text: e.actor === me.id ? 'You are back in the fight' : `${whoName(f, e.actor)} returned to the fight`, tone: 'good', color };
+        return { text: local(e.actor) ? 'You are back in the fight' : `${whoName(f, e.actor)} returned to the fight`, tone: 'good', color };
       case 'logTaken':
         if (!mine(e.actor)) return null;
-        return { text: `${whoName(f, e.actor)} recovered ${whoName(f, e.target)}'s flight log`, tone: 'good', color };
+        return { text: `${whoName(f, e.actor)} recovered ${whoName(f, e.target)}'s flight log`, icon: logIcon(), tone: 'good', color };
+      case 'station': {
+        if (e.phase === 'done') return null;
+        if (!mine(e.actor)) {
+          const near = e.phase === 'start' && hdistance(me.pos, e.pos) <= SIGNAL_RANGE;
+          return near ? { text: 'A launch station nearby is calling someone back', icon: stationIcon(), tone: 'bad' } : null;
+        }
+        if (e.phase === 'cancel') return { text: 'Call-back interrupted', icon: stationIcon(), tone: 'bad' };
+        const log = f.sim.logs.find((l) => l.holder === e.actor);
+        const target = log ? (local(log.actor) ? 'you' : whoName(f, log.actor)) : 'a squadmate';
+        return { text: `${whoName(f, e.actor)} ${e.actor === me.id && f.self ? 'are' : 'is'} calling ${target} back`, icon: stationIcon(), tone: 'good', color };
+      }
       case 'wakeRide': {
         if (!e.allied || e.rider === me.id) return null;
         const wake = f.sim.wakes.find((w) => w.id === e.wake);

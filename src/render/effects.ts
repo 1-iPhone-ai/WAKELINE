@@ -561,6 +561,22 @@ export class Effects {
           this.spray(e.pos, { x: 0, y: 1, z: 0 }, 30, { color: '#ffd27a', shape: Shape.Spark, speed: 9, spread: 0.6, size: 0.14, life: 0.9, drag: 1.2 });
           this.ring(e.pos, '#ffd27a', 0.4, 3, 0.7);
           break;
+        case 'crate': {
+          // The lid comes up: a puff of dust and a few bright chips.
+          const lid = { x: e.pos.x, y: e.pos.y + 0.45, z: e.pos.z };
+          this.spray(lid, { x: 0, y: 1, z: 0 }, 10, { color: '#ffc45a', shape: Shape.Shard, speed: 2.6, spread: 1.4, size: 0.08, life: 0.55, gravity: -9, spin: 12 });
+          this.spray(lid, { x: 0, y: 0.4, z: 0 }, 6, { color: '#e9e1d0', shape: Shape.Puff, speed: 1.2, spread: 1.3, size: 0.2, size1: 0.6, life: 0.55, drag: 3, alpha: 0.6 });
+          this.ring(e.pos, '#ffd27a', 0.3, 1.1, 0.35);
+          break;
+        }
+        case 'logTaken': {
+          const carrier = sim.actor(e.actor);
+          if (!carrier) break;
+          const at = { x: carrier.pos.x, y: carrier.pos.y + 0.2, z: carrier.pos.z };
+          this.spray(at, { x: 0, y: 1, z: 0 }, 12, { color: colorOf(carrier.squad), shape: Shape.Hex, speed: 2.4, spread: 0.7, size: 0.09, life: 0.6, drag: 1.5 });
+          this.ring(at, colorOf(carrier.squad), 0.2, 1.3, 0.45);
+          break;
+        }
         default:
           break;
       }
@@ -590,7 +606,8 @@ export class Effects {
       reach *= sim.world.ray(pos, addS(pos, d, reach), Flag.Shot).fraction;
       for (const o of sim.actors) {
         if (o.id === actorId || o.life === 'out' || o.squad === owner.squad) continue;
-        const h = rayActor(pos, d, reach, o);
+        // With the world, as the hit code does: a downed head past a thin wall does not stop it.
+        const h = rayActor(pos, d, reach, o, sim.world);
         if (h) reach = h.t;
       }
       if (this.streaks.length > 48) this.streaks.shift();

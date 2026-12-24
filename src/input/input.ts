@@ -172,6 +172,7 @@ class Input implements InputSystem {
   private pitch = 0;
   private readonly look = { yaw: 0, pitch: 0 };
   private readonly move = { x: 0, y: 0 };
+  private readonly menu = { x: 0, y: 0 };
   private intents: UiIntent[] = [];
 
   private crouchOn = false;
@@ -201,6 +202,8 @@ class Input implements InputSystem {
 
   private locked = false;
   private lockAskedAt = -Infinity;
+  /** Unadjusted mouse movement, until the platform says it has none. */
+  private rawMouse = true;
   private skipMove = false;
   private lockLost = false;
   private disconnected = false;
@@ -296,6 +299,14 @@ class Input implements InputSystem {
     return this.wheel.state;
   }
 
+  menuStick(): { x: number; y: number } {
+    // A stick already held when the menu opened has to be let go first, like navigation.
+    const idle = this.gameplay || this.navBlocked;
+    this.menu.x = idle ? 0 : this.padMoveX || 0;
+    this.menu.y = idle ? 0 : -this.padMoveY || 0;
+    return this.menu;
+  }
+
   latch(): void {
     this.latchAll();
   }
@@ -339,7 +350,7 @@ class Input implements InputSystem {
     // Browsers reject a second request while one is outstanding.
     if (this.pointerLocked() || this.time - this.lockAskedAt < 1) return;
     this.lockAskedAt = this.time;
-    this.askForLock(true);
+    this.askForLock(this.rawMouse);
   }
 
   pointerLocked(): boolean {
@@ -513,7 +524,10 @@ class Input implements InputSystem {
 
   private pressCrouch(): void {
     this.crouchLetGo = false;
-    if (this.store.settings.controls.crouchMode === 'toggle') {
+    if (this.ctx?.traversing) {
+      // Letting go of a cable or ledge is not a change of stance: land on your feet.
+      if (this.crouchOn) this.releaseCrouch();
+    } else if (this.store.settings.controls.crouchMode === 'toggle') {
       this.crouchOn = !this.crouchOn;
       if (!this.crouchOn) this.releasedBits |= Btn.Crouch;
     }
@@ -535,7 +549,8 @@ class Input implements InputSystem {
 
   private pressSprint(): void {
     if (this.sprintToggles()) {
-      this.sprintOn = !this.sprintOn;
+      // Out of a toggled crouch (after a slide) a press means "up and sprint", even if still latched on.
+      this.sprintOn = this.crouchOn || !this.sprintOn;
       this.sprintIdle = 0;
       if (!this.sprintOn) {
         this.releasedBits |= Btn.Sprint;
@@ -897,9 +912,12 @@ class Input implements InputSystem {
 
   private askForLock(raw: boolean): void {
     const failed = (err: unknown): void => {
-      // Raw mouse input is not offered everywhere; fall back to the ordinary pointer.
-      if (raw && (err as { name?: string } | null)?.name === 'NotSupportedError') this.askForLock(false);
-      else this.lockAskedAt = -Infinity;
+      // Raw mouse input is not offered everywhere; fall back to the ordinary pointer. Remembered,
+      // because a refused attempt uses up the one re-lock a browser allows without a click.
+      if (raw && (err as { name?: string } | null)?.name === 'NotSupportedError') {
+        this.rawMouse = false;
+        this.askForLock(false);
+      } else this.lockAskedAt = -Infinity;
     };
     try {
       const result = this.env.requestPointerLock(this.canvas, raw ? { unadjustedMovement: true } : undefined);

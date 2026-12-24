@@ -2,12 +2,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { InputContext, UiIntent } from '../src/app/contracts';
+import { runSteps } from '../src/app/frame';
+import { Session } from '../src/app/session';
+import { DT } from '../src/config/game';
 import { BUMPER_PAD, createSettingsStore } from '../src/config/settings';
 import { vec } from '../src/core/math';
 import { createInput, sectorAt } from '../src/input/input';
 import type { InputEnv } from '../src/input/input';
-import { Btn } from '../src/sim/commands';
+import { buildRangeMap } from '../src/maps/range';
+import { CABLE } from '../src/maps/range/layout';
+import { Btn, emptyCommand } from '../src/sim/commands';
 import type { Command } from '../src/sim/commands';
+import type { GameEvent } from '../src/sim/events';
 import { wakeReady } from '../src/sim/wake';
 import { makeSim, seconds } from './helpers';
 
@@ -71,7 +77,7 @@ function rig() {
   };
 
   const r = {
-    window, document, canvas, pads, store, ctx, input, send,
+    window, document, canvas, env, pads, store, ctx, input, send,
     frame(n = 1): void {
       for (let i = 0; i < n; i++) input.poll(FRAME, ctx);
     },
@@ -653,6 +659,24 @@ test('menus: d-pad and stick navigate with repeat, buttons confirm, back, tab an
   assert.deepEqual([c.held, c.pressed, c.actions.length, c.dYaw], [0, 0, 0, 0], 'menus send nothing to the sim');
 });
 
+test('menus: the left stick can steer a map cursor, unless it was already held', () => {
+  const r = rig();
+  const p = r.pad();
+  p.sticks(0, -1); // Still walking forward as the menu opens.
+  r.frame();
+  r.menu(true);
+  r.frame();
+  assert.deepEqual(r.input.menuStick(), { x: 0, y: 0 });
+  p.sticks();
+  r.frame();
+  p.sticks(0.8, 0.6);
+  r.frame();
+  const s = r.input.menuStick();
+  assert.ok(s.x > 0.5 && s.y > 0.3, `right and down on screen: ${s.x}, ${s.y}`);
+  r.menu(false);
+  assert.deepEqual(r.input.menuStick(), { x: 0, y: 0 });
+});
+
 test('menus by keyboard: arrows, confirm, back and tabs in order, and text boxes keep their keys', () => {
   const r = rig();
   r.menu(true);
@@ -831,6 +855,22 @@ test('a click without pointer lock never shoots; game keys are only captured dur
   assert.ok(!r.down('Space').defaultPrevented);
 });
 
+test('raw mouse input is asked for only until the platform turns it down', async () => {
+  const r = rig();
+  const asked: boolean[] = [];
+  r.env.requestPointerLock = (_canvas, options) => {
+    asked.push(!!options?.unadjustedMovement);
+    if (!options?.unadjustedMovement) return Promise.resolve();
+    return Promise.reject(Object.assign(new Error('no raw input'), { name: 'NotSupportedError' }));
+  };
+  for (let i = 0; i < 2; i++) {
+    r.unlock();
+    r.input.requestPointerLock();
+    await new Promise((done) => setImmediate(done));
+  }
+  assert.deepEqual(asked, [true, false, false], 'a refused raw request would spend the gesture-free re-lock');
+});
+
 test('a gadget preview turns ADS into cancel', () => {
   const r = rig();
   r.ctx.previewing = true;
@@ -848,4 +888,88 @@ test('dispose removes every listener', () => {
   r.input.dispose();
   assert.equal(r.window.listeners, 0);
   assert.equal(r.document.listeners, 0);
+});
+
+test('toggle crouch: letting go of a cable latches nothing, and lands on your feet', () => {
+  const r = rig();
+  r.store.settings.controls.crouchMode = 'toggle';
+  const sim = makeSim([{ pos: vec(CABLE.x0, 0.31, CABLE.z), yaw: -Math.PI / 2 }], {}, undefined, buildRangeMap());
+  const a = sim.actors[0]!;
+  const tick = (n = 1): void => {
+    for (let i = 0; i < n; i++) {
+      r.ctx.traversing = !!(a.move.cable || a.move.mantle); // as the app reports it
+      sim.step(new Map([[a.id, r.step()]]));
+    }
+  };
+  const tap = (code: string): void => {
+    r.down(code);
+    tick();
+    r.up(code);
+    tick();
+  };
+  tick(5);
+  tap('KeyE');
+  tick(seconds(0.5));
+  assert.ok(a.move.cable, 'riding');
+  tap('KeyC');
+  assert.ok(!a.move.cable, 'dropped');
+  tick(seconds(2));
+  assert.ok(a.move.grounded && !a.move.crouched, 'standing after the drop');
+  tap('KeyC');
+  assert.ok(a.move.crouched, 'on the ground the same press still latches');
+});
+
+test('toggle stances: after a slide one sprint press stands up into a sprint', () => {
+  const r = rig();
+  r.store.settings.controls.crouchMode = 'toggle';
+  const pad = r.pad();
+  const sim = makeSim([{ pos: vec(5, 0.01, 48), yaw: 0 }]);
+  const a = sim.actors[0]!;
+  const tick = (n = 1): void => {
+    for (let i = 0; i < n; i++) sim.step(new Map([[a.id, r.step()]]));
+  };
+  const tap = (button: number): void => {
+    pad.set(button, true);
+    tick(2);
+    pad.set(button, false);
+    tick();
+  };
+  pad.sticks(0, -1);
+  tick();
+  tap(10); // L3: sprint on
+  tick(seconds(1));
+  assert.ok(a.move.sprinting);
+  tap(1); // Circle: toggled crouch, so a slide
+  assert.ok(a.move.sliding);
+  tick(seconds(2.5));
+  assert.ok(!a.move.sliding && a.move.crouched && !a.move.sprinting, 'crouched after the slide');
+  tap(10);
+  tick(5);
+  assert.ok(!a.move.crouched && a.move.sprinting, `crouched ${a.move.crouched}, sprinting ${a.move.sprinting}`);
+});
+
+test('a trigger held into the next round stays quiet, however many steps its first frame runs', () => {
+  for (const perFrame of [1, 2, 4, 6]) {
+    const r = rig();
+    const session = new Session({
+      mode: 'skirmish', seed: 5, specialist: 'skiff', difficulty: 'normal', wakes: true,
+      thirdParty: false, squads: 2, human: true,
+    });
+    for (const a of session.sim.actors) if (a.squad !== 0) a.life = 'out';
+    session.step(emptyCommand()); // round 1 is won: the intermission starts
+    r.pad().set(7, true); // R2 goes down now and is never let go
+    const events: GameEvent[] = [];
+    let owed = 0;
+    let after = 0;
+    let shots = 0;
+    for (let frame = 0; frame < 600 && after < 30; frame++) {
+      r.input.poll(perFrame * DT, r.ctx);
+      events.length = 0;
+      owed = runSteps(session, owed + perFrame * DT, () => r.input.command(), () => r.input.latch(), events);
+      shots += events.filter((e) => e.t === 'shot' && e.actor === session.playerId).length;
+      if (session.round === 2) after++;
+    }
+    assert.equal(after, 30, 'round 2 is under way');
+    assert.equal(shots, 0, `${perFrame} step(s) a frame`);
+  }
 });

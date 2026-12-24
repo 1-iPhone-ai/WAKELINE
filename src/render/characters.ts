@@ -154,6 +154,9 @@ interface ActorView {
   w: Weights;
   fresh: boolean;
   phase: number;
+  /** Forward tip of the whole body while diving, radians, and the way it is travelling. */
+  lean: number;
+  heading: number;
   spin: number;
   seed: number;
   flash: number;
@@ -280,7 +283,7 @@ export class Characters {
     this.group.add(root);
     return {
       key, specialist: a.specialist, target, root, mesh, bones, material, shield: null, shieldMaterial: null,
-      w: zeroWeights(), fresh: true, phase: a.id * 1.7, spin: 0, seed: (a.id * 0.618) % 1, flash: 0,
+      w: zeroWeights(), fresh: true, phase: a.id * 1.7, lean: 0, heading: a.yaw, spin: 0, seed: (a.id * 0.618) % 1, flash: 0,
       flashColor: new Color(), outAt: -1, wasAlive: a.life !== 'out', stance: MOVE.standHeight,
     };
   }
@@ -351,9 +354,19 @@ export class Characters {
         y = a.prevPos.y + jy * ctx.alpha;
         z = a.prevPos.z + jz * ctx.alpha;
       }
-      const yaw = a.prevYaw + wrapAngle(a.yaw - a.prevYaw) * ctx.alpha;
+      let yaw = a.prevYaw + wrapAngle(a.yaw - a.prevYaw) * ctx.alpha;
+      // Divers face the way they are flying, whatever they are looking at.
+      if (a.dive?.phase === 'fall') v.heading = Math.hypot(a.vel.x, a.vel.z) > 4 ? Math.atan2(-a.vel.x, -a.vel.z) : yaw;
+      yaw += wrapAngle(v.heading - yaw) * v.w.dive;
       v.root.position.set(x, y, z);
-      v.root.rotation.set(0, yaw, 0);
+      // A diver tips forward about the hips, further the faster they fall, and rights to land.
+      const tip = a.dive?.phase === 'fall' ? clamp((-a.vel.y - 9) / 14, 0, 1) * 1.05 + 0.12 : 0;
+      v.lean = v.fresh ? tip : approach(v.lean, tip, 1 - Math.exp(-dt * 5));
+      if (v.lean > 0.005) {
+        const swing = 0.95 * Math.sin(v.lean);
+        v.root.position.set(x + swing * Math.sin(yaw), y + 0.95 * (1 - Math.cos(v.lean)), z + swing * Math.cos(yaw));
+      }
+      v.root.rotation.set(v.lean > 0.005 ? -v.lean : 0, yaw, 0, 'YXZ');
 
       const hidden = a.id === ctx.hiddenId;
       _sphere.center.set(x, y + 0.9, z);
@@ -599,7 +612,9 @@ export class Characters {
     if (id === 'spool') headYaw = Math.sin(time * 0.55 + v.seed * 11) * 0.55 * w.idle;
     else if (id === 'gauge') headYaw = Math.sin(time * 0.37 + v.seed * 5) * 0.35 * w.idle;
     bones[Bone.Head]!.position.copy(head);
-    bones[Bone.Head]!.quaternion.setFromEuler(_e.set(clamp(look, -0.55, 0.6) * (1 - w.down * 0.8) - w.down * 0.15, headYaw, w.slide * 0.06, 'YXZ'));
+    // A leaning diver keeps their chin up to see where they are going.
+    const chin = clamp(look, -0.55, 0.6) * (1 - w.down * 0.8) - w.down * 0.15 + v.lean * 0.6;
+    bones[Bone.Head]!.quaternion.setFromEuler(_e.set(chin, headYaw, w.slide * 0.06, 'YXZ'));
 
     // ---- weapon placement
     const pivotX = neck.x;

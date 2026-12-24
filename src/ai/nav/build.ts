@@ -534,10 +534,12 @@ class Builder {
             if (ii >= 0 && ii < nx && kk >= 0 && kk < nz) {
               const o = ii + kk * nx;
               for (let m = this.colStart[o] as number; m < (this.colStart[o + 1] as number); m++) {
-                if (Math.abs(this.y[m]! - y) <= reach) {
-                  found = true;
-                  break;
-                }
+                const dy = this.y[m]! - y;
+                if (Math.abs(dy) > reach) continue;
+                // More than a step apart is only level across a slope: a ledge has nothing halfway.
+                if (Math.abs(dy) > STEP && Number.isNaN(this.support(this.x[n]! + (di * cell) / 2, this.z[n]! + (dk * cell) / 2, y + dy / 2 - 0.2, y + dy / 2 + 0.2, 0))) continue;
+                found = true;
+                break;
               }
             }
             if (!found) mask[n]! |= 1 << d;

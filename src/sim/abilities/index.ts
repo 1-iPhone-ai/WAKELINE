@@ -2,7 +2,7 @@
 import { ABILITY } from '../../config/abilities';
 import { SPECIALISTS } from '../../config/specialists';
 import { DT } from '../../config/game';
-import { MOVE } from '../../config/tuning';
+import { MOVE, WAKE } from '../../config/tuning';
 import type { Vec3 } from '../../core/math';
 import { addS, clone, cross, distance, flatForward, hdir, hdistance, hlength, lerp, sub, vec, yawFromDir, wrapAngle } from '../../core/math';
 import { Flag } from '../../world/brush';
@@ -10,11 +10,13 @@ import { bodyHeight, eyePos } from '../actor';
 import { Btn, pressed } from '../commands';
 import type { Command } from '../commands';
 import { chestPos } from '../combat/hitbox';
+import { sightClear } from '../combat/vision';
 import { cancelHeal, cancelReload } from '../combat/weapons';
 import type { GameEvent } from '../events';
+import { canStand } from '../movement';
 import type { Sim } from '../sim';
 import type { Actor, Device, DeviceKind, PingMark } from '../types';
-import { abilityPreview } from './preview';
+import { abilityPreview, towSight } from './preview';
 
 export { abilityPreview } from './preview';
 export type { AbilityPreview } from './preview';
@@ -57,6 +59,9 @@ function bankTurn(sim: Sim, a: Actor): void {
     fail(sim, a, 'Look where you want to swing');
     return;
   }
+  // Only a turn that really happens interrupts what the hands were doing.
+  cancelReload(sim, a);
+  cancelHeal(sim, a);
   const dir = flatForward(from + applied);
   a.vel.x = dir.x * speed;
   a.vel.z = dir.z * speed;
@@ -79,12 +84,12 @@ function press(sim: Sim, a: Actor, slot: Slot): void {
     fail(sim, a, 'Hands are busy');
     return;
   }
-  cancelReload(sim, a);
-  cancelHeal(sim, a);
   if (a.specialist === 'skiff' && slot === 'tactical') {
     bankTurn(sim, a);
     return;
   }
+  cancelReload(sim, a);
+  cancelHeal(sim, a);
   a.ability.preview = slot;
   a.ability.anchor = null;
 }
@@ -160,7 +165,7 @@ function updateTows(sim: Sim): void {
     if (!f) continue;
     const rigger = sim.actor(f.source);
     if (!rigger) continue;
-    if (rigger.life !== 'alive' || t.life !== 'downed' || !sim.world.lineClear(eyePos(rigger), chestPos(t), Flag.Shot)) {
+    if (rigger.life !== 'alive' || t.life !== 'downed' || !towSight(sim, rigger, t)) {
       t.move.forced = null;
       t.vel.x = t.vel.y = t.vel.z = 0;
     }
@@ -176,7 +181,8 @@ function updateSpindles(sim: Sim): void {
       if (a.squad !== d.squad || a.life !== 'alive' || restored.has(a.id)) continue;
       if (a.shield >= a.maxShield || sim.time - a.lastHurtAt < ABILITY.spindleDelay) continue;
       if (hdistance(a.pos, d.pos) > ABILITY.spindleRadius || Math.abs(a.pos.y - (d.pos.y - 0.5)) > 2.5) continue;
-      if (!sim.world.lineClear(top, chestPos(a), Flag.Shot)) continue;
+      // Visible allies: walls and sight clouds cut the repair off, a pane of glass does not.
+      if (!sightClear(sim, top, chestPos(a))) continue;
       a.shield = Math.min(a.maxShield, a.shield + ABILITY.spindleRate * DT);
       restored.add(a.id);
     }
@@ -262,14 +268,36 @@ export function updateDevices(sim: Sim): void {
 }
 
 /**
- * Skiff passive: where a fast airborne body will come down, or null if it will hit a wall first
- * or is not moving fast enough to matter.
+ * Skiff passive: where a fast body will come down, or null if it will hit a wall first or is not
+ * moving fast enough to matter. On the ground this is the jump being lined up: the momentum held
+ * now plus a jump pressed now (including the push from a ride).
  */
 export function predictLanding(sim: Sim, a: Actor): Vec3 | null {
-  if (a.move.grounded || a.move.cable || hlength(a.vel) < 6.5) return null;
-  const half = bodyHeight(a) / 2;
-  let p = vec(a.pos.x, a.pos.y + half, a.pos.z);
+  const m = a.move;
+  if (a.life !== 'alive' || a.dive || m.cable || m.mantle || hlength(a.vel) < 6.5) return null;
   const v = clone(a.vel);
+  let height = bodyHeight(a);
+  if (m.grounded) {
+    // As the jump itself goes: it needs headroom and legs that have shaken off a long fall, and
+    // one taken while using a consumable is slowed to a walk.
+    if (!canStand(sim, a) || sim.time < m.recoverUntil || a.heal) return null;
+    height = MOVE.standHeight;
+    v.y = MOVE.jumpSpeed;
+    const b = m.boost;
+    if (b && !b.jumpUsed && b.until >= sim.time - DT) {
+      // The same impulse and cap as applyBoostJump.
+      const cap = Math.max(hlength(v), WAKE.jumpImpulseCap);
+      v.x += b.dir.x * WAKE.jumpImpulse;
+      v.z += b.dir.z * WAKE.jumpImpulse;
+      const speed = hlength(v);
+      if (speed > cap) {
+        v.x *= cap / speed;
+        v.z *= cap / speed;
+      }
+    }
+  }
+  const half = height / 2;
+  let p = vec(a.pos.x, a.pos.y + half, a.pos.z);
   const step = 1 / 30;
   for (let i = 0; i < 60; i++) {
     const next = vec(p.x + v.x * step, p.y + v.y * step - 0.5 * MOVE.gravity * step * step, p.z + v.z * step);

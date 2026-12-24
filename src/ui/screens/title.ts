@@ -48,6 +48,9 @@ export function titleScreen(ctx: UiContext): ScreenView {
   const last = modes.includes(game().lastMode) ? game().lastMode : modes[0];
   let first: HTMLElement | null = null;
   let lastSub: HTMLElement | null = null;
+  let triosSub: HTMLElement | null = null;
+  const blurb = (mode: ModeId) =>
+    mode === 'trios' ? `${game().squads} squads of three on the salt basin. Last squad standing.` : MODE_INFO[mode].blurb;
   const continueSub = () => (last ? `${MODE_INFO[last].name} · ${SPECIALISTS[game().specialist].name}` : '');
   if (last) {
     lastSub = h('span', 'wl-btn-sub', continueSub());
@@ -56,13 +59,9 @@ export function titleScreen(ctx: UiContext): ScreenView {
   }
   menu.append(h('div', 'wl-menu-label', 'Play'));
   for (const mode of modes) {
-    const info = MODE_INFO[mode];
-    const b = button(
-      ctx.nav,
-      [h('span', 'wl-btn-title', info.name), h('span', 'wl-btn-sub', info.blurb)],
-      () => start(mode),
-      'wl-mode',
-    );
+    const sub = h('span', 'wl-btn-sub', blurb(mode));
+    if (mode === 'trios') triosSub = sub;
+    const b = button(ctx.nav, [h('span', 'wl-btn-title', MODE_INFO[mode].name), sub], () => start(mode), 'wl-mode');
     b.dataset.mode = mode;
     menu.append(b);
     first ??= b;
@@ -101,6 +100,7 @@ export function titleScreen(ctx: UiContext): ScreenView {
     refresh: () => {
       spec.refresh();
       if (lastSub) lastSub.textContent = continueSub();
+      if (triosSub) triosSub.textContent = blurb('trios');
       hints.refresh();
     },
     update: () => hints.refresh(),
