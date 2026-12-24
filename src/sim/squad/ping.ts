@@ -102,6 +102,14 @@ export function ackPing(sim: Sim, mark: PingMark, actor: Actor, text: string): v
   sim.emit({ t: 'ack', actor: actor.id, squad: actor.squad, text });
 }
 
+/** A callout from a squad member; it attaches to the ping it answers, if that still exists. */
+export function handleSay(sim: Sim, a: Actor, text: string, pingId: number | null): void {
+  if (a.life === 'out') return;
+  const mark = pingId === null ? undefined : sim.pings.find((p) => p.id === pingId && p.squad === a.squad);
+  if (mark) ackPing(sim, mark, a, text);
+  else sim.emit({ t: 'ack', actor: a.id, squad: a.squad, text });
+}
+
 export function updatePings(sim: Sim): void {
   if (!sim.pings.length) return;
   const check = sim.tick % 6 === 0;

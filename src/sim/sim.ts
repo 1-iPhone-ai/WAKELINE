@@ -18,7 +18,7 @@ import type { ModeRules } from './mode';
 import { separateActors, updateMovement } from './movement';
 import { updateDowned } from './squad/downed';
 import { updateInteraction } from './squad/interact';
-import { handlePing, updatePings } from './squad/ping';
+import { handlePing, handleSay, updatePings } from './squad/ping';
 import { resolveTick } from './squad/resolve';
 import type {
   Actor, Cloud, Crate, DamageRequest, Device, DoorState, FlightLog, GroundItem, PingMark, Projectile,
@@ -145,6 +145,7 @@ export class Sim {
       for (const action of c.actions) {
         if (this.rules.handleAction?.(this, a, action)) continue;
         if (action.type === 'ping') handlePing(this, a, action.kind);
+        else if (action.type === 'say') handleSay(this, a, action.text, action.ping);
         else handleCombatAction(this, a, action);
       }
     }

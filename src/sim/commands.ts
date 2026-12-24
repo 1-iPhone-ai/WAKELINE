@@ -41,6 +41,8 @@ export type InventoryOp =
 
 export type CommandAction =
   | { type: 'ping'; kind: PingKind }
+  /** A squad callout, optionally answering a ping ("Covering winch", "Need shields"). */
+  | { type: 'say'; text: string; ping: number | null }
   | { type: 'heal'; kind: ConsumableKind }
   | { type: 'throwable'; kind: 'frag' | 'cloud' }
   | { type: 'cancel' }
