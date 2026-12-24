@@ -359,9 +359,11 @@ function beginMantle(a: Actor, kind: 'mantle' | 'vault', mid: Vec3, to: Vec3, du
 function updateMantle(sim: Sim, a: Actor, c: Command): void {
   const m = a.move;
   const mt = m.mantle!;
-  if (pressed(c, Btn.Crouch)) {
-    // Cancel and drop back down.
+  // Cancel and drop back down, but only from open air: part-way over a deep box the body is
+  // still inside its far corner, and letting go there would wedge it for good.
+  if (pressed(c, Btn.Crouch) && clearAt(sim, a.pos, MOVE.crouchHeight)) {
     m.mantle = null;
+    m.crouched = !canStand(sim, a);
     m.mantleBlockedUntil = sim.time + 0.45;
     m.grounded = false;
     // Letting go is a drop, not a springboard: no rebound off the ledge just left.
