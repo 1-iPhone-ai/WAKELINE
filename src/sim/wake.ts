@@ -129,7 +129,7 @@ export function findRide(sim: Sim, a: Actor): RideCandidate | null {
   }
   for (const d of sim.devices) {
     if (d.kind !== 'gust' || !d.dir) continue;
-    const end = vec(d.pos.x + d.dir.x * GUST_LENGTH, d.pos.y, d.pos.z + d.dir.z * GUST_LENGTH);
+    const end = d.end ?? vec(d.pos.x + d.dir.x * GUST_LENGTH, d.pos.y, d.pos.z + d.dir.z * GUST_LENGTH);
     consider('gust', d.id, d.pos, end, GUST_RADIUS);
   }
   return best;
