@@ -1,5 +1,5 @@
 import { defineConfig } from 'vite';
-import { GAME_TITLE } from './src/config/game';
+import { GAME_TITLE } from './src/config/game.ts';
 
 export default defineConfig({
   base: './',

@@ -27,7 +27,7 @@ export type DeviceKind = 'kbm' | 'xbox' | 'dualsense' | 'generic';
 
 export const DEFAULT_KBM: Bindings = {
   forward: ['KeyW'], back: ['KeyS'], left: ['KeyA'], right: ['KeyD'], sprint: ['ShiftLeft'], jump: ['Space'],
-  crouch: ['KeyC', 'ControlLeft'], fire: ['Mouse0'], ads: ['Mouse2'], interact: ['KeyE'], reload: ['KeyR'],
+  crouch: ['KeyC'], fire: ['Mouse0'], ads: ['Mouse2'], interact: ['KeyE'], reload: ['KeyR'],
   slot1: ['Digit1'], slot2: ['Digit2'], swap: ['WheelUp', 'WheelDown'], holster: ['KeyH'], melee: ['KeyV'],
   tactical: ['KeyQ'], ultimate: ['KeyZ'], ping: ['Mouse1', 'KeyF'], heal: ['Digit4'], throw: ['KeyG'],
   map: ['KeyM'], inventory: ['Tab'], pause: ['Escape', 'KeyP'], inspect: ['KeyI'],
@@ -74,6 +74,8 @@ export interface ControlSettings {
   moveOuterDeadzone: number;
   responseExponent: number;
   sprintMode: 'hold' | 'toggle';
+  /** Sprint mode while a controller is in use (holding L3 is tiring). */
+  padSprintMode: 'hold' | 'toggle';
   crouchMode: 'hold' | 'toggle';
   autoSprint: boolean;
   /** 0 disables controller aim slowdown. */
@@ -120,7 +122,7 @@ export function defaultSettings(): Settings {
       mouseSensitivity: 1, mouseInvertY: false, adsSensitivity: 0.85, scopeSensitivity: 0.6, padYawSpeed: 3.6,
       padPitchSpeed: 2.4, padInvertY: false, padAccel: 1.35, padAccelTime: 0.35, lookInnerDeadzone: 0.09,
       lookOuterDeadzone: 0.96, moveInnerDeadzone: 0.14, moveOuterDeadzone: 0.92, responseExponent: 1.8,
-      sprintMode: 'hold', crouchMode: 'hold', autoSprint: false, aimSlow: 0.45, triggerPress: 0.5,
+      sprintMode: 'hold', padSprintMode: 'toggle', crouchMode: 'hold', autoSprint: false, aimSlow: 0.45, triggerPress: 0.5,
       triggerRelease: 0.3,
     },
     access: {

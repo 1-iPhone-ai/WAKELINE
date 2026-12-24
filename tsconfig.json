@@ -17,7 +17,8 @@
     "verbatimModuleSyntax": true,
     "useDefineForClassFields": true,
     "types": ["node", "vite/client"],
-    "noEmit": true
+    "noEmit": true,
+    "allowImportingTsExtensions": true
   },
   "include": ["src", "tests", "scripts", "vite.config.ts"]
 }
