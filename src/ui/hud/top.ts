@@ -186,9 +186,10 @@ export class ModeText {
 export class SquadsLeft {
   readonly el: HTMLElement;
   private readonly count = h('b');
+  private readonly label = h('span', '', 'squads left');
 
   constructor() {
-    this.el = h('div', 'wl-squads-left', this.count, h('span', '', 'squads left'));
+    this.el = h('div', 'wl-squads-left', this.count, this.label);
   }
 
   update(f: HudFrame): void {
@@ -204,7 +205,10 @@ export class SquadsLeft {
       n = total > 1 ? seen.size : undefined;
     }
     setShown(this.el, !range && n !== undefined);
-    if (n !== undefined) setText(this.count, String(n));
+    if (n !== undefined) {
+      setText(this.count, String(n));
+      setText(this.label, n === 1 ? 'squad left' : 'squads left');
+    }
   }
 }
 

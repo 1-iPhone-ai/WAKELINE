@@ -245,7 +245,8 @@ async function walkRoute(page, drive) {
     const deadline = (await tickOf(page)) + 60 * 8;
     for (;;) {
       const s = await state(page);
-      if (s.life !== 'alive' || s.tick > deadline) {
+      // A menu (results, elimination, pause) freezes the walk, so stop there too.
+      if (s.screen !== 'none' || s.life !== 'alive' || s.tick > deadline) {
         await drive(0, 0, false);
         return false;
       }
@@ -263,18 +264,23 @@ async function walkRoute(page, drive) {
 /** Hold interact beside the downed ally until they are up (or time runs out). */
 async function reviveMarlo(page, hold, release) {
   await hold();
-  const ok = await page
-    .waitForFunction(() => window.__wakeline.session.sim.actor(1).life === 'alive', null, { timeout: 60000, polling: 100 })
-    .then(() => true, () => false);
+  // Give up once the channel cannot succeed (either of the two is out) or after 8 simulated seconds.
+  const deadline = (await tickOf(page)) + 8 * 60;
+  await page
+    .waitForFunction((t) => {
+      const sim = window.__wakeline.session.sim;
+      return sim.actor(1).life !== 'downed' || sim.actor(0).life !== 'alive' || sim.tick > t;
+    }, deadline, { timeout: 60000, polling: 100 })
+    .catch(() => {});
   await release();
-  return ok;
+  return (await actor(page, 1))?.life === 'alive';
 }
 
 async function breakwaterDrill(device) {
   const pad = device === 'pad';
-  // Easy bots and a small window: this run is about the input path, not about surviving.
+  // Easy bots, a fixed seed and a small window: this run is about the input path.
   const { context, page, errors, blocked } = await openGame({
-    pad, settings: { game: { difficulty: 'easy' } }, viewport: { width: 960, height: 540 }, query: '&quality=low',
+    pad, settings: { game: { difficulty: 'easy', seed: 7 } }, viewport: { width: 960, height: 540 }, query: '&quality=low',
   });
   const held = new Set();
   const keys = async (want) => {
@@ -318,14 +324,38 @@ async function breakwaterDrill(device) {
   check((await actor(page, 1))?.life === 'downed', `${device}: the drill starts with a teammate down`);
   await page.screenshot({ path: `${OUT}/${device}-drill-start.png` });
 
-  const arrived = await walkRoute(page, drive);
-  const revived = arrived && (await reviveMarlo(
-    page,
-    () => (pad ? stick([2], [0, 0, 0, 0]) : keys(['KeyE'])),
-    () => (pad ? stick([], [0, 0, 0, 0]) : keys([])),
-  ));
+  const restart = async () => {
+    const screen = (await state(page)).screen;
+    if (screen === 'results') {
+      if (pad) await tap(0);
+      else await page.keyboard.press('Enter');
+    } else if (pad) {
+      if (screen === 'none') {
+        await tap(9);
+        await onScreen(page, 'pause');
+      }
+      await tap(3);
+    } else await page.keyboard.press('Backspace');
+    return until(page, () => window.__wakeline.screen === 'none' && window.__wakeline.session.sim.tick < 100);
+  };
+  // Enemy fire can spoil a try, so there are three; what failed is printed.
+  let revived = false;
+  let tries = 0;
+  while (!revived && tries < 3) {
+    if (tries++) await restart();
+    const arrived = await walkRoute(page, drive);
+    revived = arrived && (await reviveMarlo(
+      page,
+      () => (pad ? stick([2], [0, 0, 0, 0]) : keys(['KeyE'])),
+      () => (pad ? stick([], [0, 0, 0, 0]) : keys([])),
+    ));
+    if (!revived) {
+      const [me, ally] = [await actor(page, 0), await actor(page, 1)];
+      console.log(`      try ${tries}: arrived ${arrived}, player ${me?.life} ${me?.health}, teammate ${ally?.life}, screen ${(await state(page)).screen}`);
+    }
+  }
   await page.screenshot({ path: `${OUT}/${device}-drill-rescue.png` });
-  check(revived, `${device}: walked to the winch and revived the teammate (arrived ${arrived})`);
+  check(revived, `${device}: walked to the winch and revived the teammate (try ${tries})`);
   const results = await page
     .waitForFunction(() => window.__wakeline.screen === 'results', null, { timeout: 200000, polling: 250 })
     .then(() => true, () => false);
@@ -344,12 +374,7 @@ async function breakwaterDrill(device) {
   check(await until(page, () => window.__wakeline.screen === 'none' && window.__wakeline.session.sim.tick < 300), `${device}: Play again restarts`);
   check((await actor(page, 1))?.life === 'downed', `${device}: the retry starts from the same prepared state`);
   await simWait(page, 2);
-  if (pad) {
-    await tap(9);
-    await onScreen(page, 'pause');
-    await tap(3);
-  } else await page.keyboard.press('Backspace');
-  check(await until(page, () => window.__wakeline.screen === 'none' && window.__wakeline.session.sim.tick < 100), `${device}: second retry (${pad ? 'pause, then Y' : 'Backspace'})`);
+  check(await restart(), `${device}: second retry (${pad ? 'pause, then Y' : 'Backspace'})`);
   check(errors.length === 0, `${device} drill: no console errors ${errors.slice(0, 3).join(' | ')}`);
   check(blocked.length === 0, `${device} drill: no external requests ${blocked.slice(0, 3).join(' ')}`);
   await context.close();

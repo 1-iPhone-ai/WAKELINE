@@ -199,7 +199,8 @@ export function mapScreen(ctx: UiContext): ScreenView {
     setText(title, sim.map.name);
     const squads = new Set<number>();
     for (const a of sim.actors) if (a.life !== 'out') squads.add(a.squad);
-    setText(sub, sim.rules.id === 'range' ? 'Training course' : `${frame.hud?.squadsLeft ?? squads.size} squads left`);
+    const left = frame.hud?.squadsLeft ?? squads.size;
+    setText(sub, sim.rules.id === 'range' ? 'Training course' : `${left} ${left === 1 ? 'squad' : 'squads'} left`);
     setClass(warning, 'wl-off', sim.time - me.lastHurtAt > 1.2);
     const now = performance.now();
     if (now - lastDraw < 90) return;
