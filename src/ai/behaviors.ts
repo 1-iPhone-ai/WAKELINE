@@ -1,0 +1,555 @@
+/**
+ * What to do next. Each behavior reads only what the bot knows (its memory, its squad's shared
+ * picture and the public rules such as the salt front), scores the situation, and the winner
+ * proposes a plan. Later modes can add looting or returns as further entries.
+ */
+import type { Vec3 } from '../core/math';
+import { clone, distance, flatForward, flatRight, hdir, hdistance, lerp, vec } from '../core/math';
+import type { Rng } from '../core/rng';
+import { eyePos } from '../sim/actor';
+import { chestPos } from '../sim/combat/hitbox';
+import { sightClear } from '../sim/combat/vision';
+import { bestConsumable } from '../sim/combat/weapons';
+import type { Sim } from '../sim/sim';
+import { inReviveReach } from '../sim/squad/interact';
+import type { Actor, Circle } from '../sim/types';
+import { PREFERRED_RANGE } from './combat';
+import { canPlace, chokeAnchors, groundToward, ready, throwSolution, towPlan } from './kit';
+import type { CastKind } from './kit';
+import { viewArc } from './perception';
+import type { Contact, Perception } from './perception';
+import type { Profile } from './profile';
+import type { Role, Squad } from './squad';
+import * as T from './tactics';
+
+export interface CastRequest {
+  kind: CastKind;
+  points: Vec3[];
+  reason: string;
+}
+
+export interface Plan {
+  goal: string;
+  why: string;
+  dest: Vec3 | null;
+  stop: number;
+  sprint: boolean;
+  /** Stay low once there. */
+  crouch: boolean;
+  /** Where to watch when nothing is in view. */
+  look: Vec3 | null;
+  fire: boolean;
+  /** Sidestep while fighting from the destination. */
+  strafe: boolean;
+  heal: boolean;
+  revive: number | null;
+  /** Downed guard raised. */
+  guard: boolean;
+  holster: boolean;
+  /** May slide-jump a wake for the squad on the way. */
+  launch: boolean;
+  cast: CastRequest | null;
+}
+
+export interface Memory {
+  /** Last position chosen for a goal, and the threat it was chosen against. */
+  spot: Vec3 | null;
+  spotGoal: string;
+  spotAt: number;
+  spotThreat: Vec3;
+  /** Which way this bot flanks. */
+  side: number;
+  screenedAt: number;
+  /** Downed ally whose shooter is being cleared first, and since when. */
+  clearFor: number;
+  clearSince: number;
+  /** Last time a revive was abandoned to fight. */
+  brokeOffAt: number;
+}
+
+export interface Ctx {
+  sim: Sim;
+  me: Actor;
+  profile: Profile;
+  rng: Rng;
+  senses: Perception;
+  squad: Squad;
+  memory: Memory;
+  /** Squadmates still in the round (standing or downed), not me. */
+  allies: Actor[];
+  /** Where squadmates are or are going. */
+  crowd: Vec3[];
+  /** Hostiles believed on their feet, most pressing first. */
+  threats: Contact[];
+  /** Remembered eye positions of those threats. */
+  eyes: Vec3[];
+  zone: Circle | null;
+  /** Shared per-tick allowance for position searches. */
+  spend(): boolean;
+}
+
+export interface Behavior {
+  goal: string;
+  score(c: Ctx): number;
+  plan(c: Ctx): Plan;
+}
+
+const plan = (goal: string, why: string, p: Partial<Plan> = {}): Plan => ({
+  goal, why, dest: null, stop: 0.6, sprint: false, crouch: false, look: null, fire: true, strafe: false,
+  heal: false, revive: null, guard: false, holster: false, launch: false, cast: null, ...p,
+});
+
+const hp = (a: Actor): number => a.health + a.shield;
+const head = (p: Vec3): Vec3 => T.up(p, 1.4);
+const opts = (c: Ctx): T.SpotOptions => ({ others: c.crowd, zone: c.zone, rng: c.rng });
+const gunRange = (a: Actor): number => {
+  const w = a.weapons[a.active];
+  return w ? PREFERRED_RANGE[w.id] : 12;
+};
+
+function underThreat(c: Ctx): boolean {
+  if (c.sim.time - c.senses.hurtAt < 2) return true;
+  return c.threats.some((t) => t.visible || c.sim.time - t.updatedAt < 2.5);
+}
+
+function nearest(list: readonly Actor[], p: Vec3): Actor | null {
+  let best: Actor | null = null;
+  for (const a of list) if (!best || hdistance(a.pos, p) < hdistance(best.pos, p)) best = a;
+  return best;
+}
+
+/** Reuse the last position chosen for this goal until it goes stale. */
+function spot(c: Ctx, goal: string, threat: Vec3, maxAge: number, find: () => Vec3 | null): Vec3 | null {
+  const m = c.memory;
+  if (m.spot && m.spotGoal === goal && c.sim.time - m.spotAt < maxAge && hdistance(m.spotThreat, threat) < 4) return m.spot;
+  if (!c.spend()) return m.spotGoal === goal ? m.spot : null;
+  m.spot = find();
+  m.spotGoal = goal;
+  m.spotAt = c.sim.time;
+  m.spotThreat = clone(threat);
+  return m.spot;
+}
+
+const downed: Behavior = {
+  goal: 'downed',
+  score: (c) => (c.me.life === 'downed' ? 1000 : 0),
+  plan(c) {
+    const { me, sim } = c;
+    const threat = c.threats[0]?.pos ?? c.senses.hurtFrom ?? c.senses.noise;
+    const guard = !!threat && (sim.time - c.senses.hurtAt < 3 || c.threats.some((t) => t.visible || sim.time - t.updatedAt < 4));
+    const look = threat ? T.up(threat, 1.1) : null;
+    if (me.revivedBy !== null) return plan('downed', 'being revived: guard toward the threat', { look, guard, fire: false });
+    let dest: Vec3 | null = null;
+    let why = 'down: holding still with guard toward the threat';
+    if (c.eyes.length && T.exposed(sim, c.eyes, T.up(me.pos, 0.6))) {
+      dest = spot(c, 'downed', c.eyes[0]!, 3, () => T.findCover(sim, me.pos, c.eyes, opts(c)));
+      why = 'down: crawling out of the line of fire';
+    }
+    if (!dest) {
+      const helper = nearest(c.allies.filter((a) => a.life === 'alive'), me.pos);
+      if (helper && hdistance(helper.pos, me.pos) > 1.5) {
+        dest = clone(helper.pos);
+        why = `down: crawling toward ${helper.name}`;
+      }
+    }
+    return plan('downed', why, { dest, stop: 1.4, look, guard, fire: false });
+  },
+};
+
+const evade: Behavior = {
+  goal: 'evade',
+  score: (c) => (c.me.life === 'alive' && liveFrag(c) ? 950 : 0),
+  plan(c) {
+    const frag = liveFrag(c)!;
+    const d = hdir(frag, c.me.pos);
+    const away = d.x || d.z ? d : vec(1, 0, 0);
+    const dest = T.standPoint(c.sim, c.me.pos.x + away.x * 7, c.me.pos.y, c.me.pos.z + away.z * 7)
+      ?? T.findCover(c.sim, c.me.pos, [T.up(frag, 0.2)], opts(c));
+    return plan('evade', 'frag: getting clear', { dest, sprint: true, look: c.threats[0] ? head(c.threats[0].pos) : null });
+  },
+};
+
+/** A frag this bot can see (or that landed at its feet). */
+function liveFrag(c: Ctx): Vec3 | null {
+  const { me, sim } = c;
+  for (const t of sim.throwables) {
+    if (t.kind !== 'frag' || distance(t.pos, me.pos) > 6) continue;
+    if (distance(t.pos, me.pos) < 2.5) return t.pos;
+    const eye = eyePos(me);
+    const at = T.up(t.pos, 0.1);
+    if (viewArc(eye, me.yaw, me.pitch, at) && sightClear(sim, eye, at)) return t.pos;
+  }
+  return null;
+}
+
+const zone: Behavior = {
+  goal: 'zone',
+  score(c) {
+    const z = c.sim.zone;
+    if (!z?.active || c.me.life !== 'alive') return 0;
+    if (T.outside(z.current, c.me.pos, 0.5)) return 900;
+    if (z.shrinkStart === Infinity || !T.outside(z.next, c.me.pos, 1.5)) return 0;
+    const travel = (Math.hypot(c.me.pos.x - z.next.x, c.me.pos.z - z.next.z) - z.next.r) / 5.5;
+    return z.shrinkStart - c.sim.time < travel + 7 ? 650 : 0;
+  },
+  plan(c) {
+    const z = c.sim.zone!;
+    const circle = z.next.r > 1 ? z.next : z.current;
+    const p = T.into(circle, c.me.pos, Math.min(4, circle.r * 0.4));
+    const dest = T.footingIn(c.sim, circle, p, [c.me.pos.y, c.squad.home.y]) ?? p;
+    const why = T.outside(z.current, c.me.pos, 0.5) ? 'outside the salt front: moving in' : 'rotating before the front closes';
+    return plan('zone', why, { dest, stop: 1, sprint: true, look: c.threats[0] ? head(c.threats[0].pos) : null, launch: true });
+  },
+};
+
+/** Walk to the downed ally's side and hold the revive. */
+function approach(c: Ctx, t: Actor, why: string): Plan {
+  const { me, sim } = c;
+  const watch = c.threats[0] ? head(c.threats[0].pos) : null;
+  if (inReviveReach(sim, me, t) && hdistance(me.pos, t.pos) <= 1.75) {
+    return plan('revive', `reviving ${t.name}`, { revive: t.id, fire: false, look: watch ?? T.up(t.pos, 0.5) });
+  }
+  const side = spot(c, 'revive', t.pos, 1, () => T.reviveSpot(sim, me.pos, t.pos, c.eyes)?.pos ?? null);
+  const far = hdistance(me.pos, t.pos);
+  // Arrived beside them but still out of reach (a wall or ledge between): close right in.
+  const dest = side && hdistance(me.pos, side) > 0.6 ? side : t.pos;
+  return plan('revive', why, { dest: clone(dest), stop: dest === t.pos ? 1 : 0.3, sprint: far > 5, look: far < 6 ? watch : null });
+}
+
+const revive: Behavior = {
+  goal: 'revive',
+  score(c) {
+    const r = c.squad.rescue;
+    if (!r || r.rescuer !== c.me.id || c.me.life !== 'alive') return 0;
+    const t = c.sim.actor(r.target);
+    if (!t || t.life !== 'downed' || !t.down) return 0;
+    if (c.me.interaction?.kind === 'revive') return 820;
+    const spare = t.down.bleed - hdistance(c.me.pos, t.pos) / 6;
+    // Having just broken off to fight, or hurt and under fire with time in hand, look after yourself first.
+    if (spare > 7 && (c.sim.time - c.memory.brokeOffAt < 2.5 || (c.sim.time - c.senses.hurtAt < 1.5 && hp(c.me) < 90))) return 400;
+    return t.down.bleed < 10 ? 740 : 700;
+  },
+  plan(c) {
+    const { me, sim } = c;
+    const t = sim.actor(c.squad.rescue!.target)!;
+    const recent = c.threats.filter((th) => sim.time - th.updatedAt < 6);
+    const bleed = t.down!.bleed;
+    if (me.interaction?.kind === 'revive') {
+      const close = recent.find((th) => th.visible && hdistance(me.pos, th.pos) < 8);
+      const heavy = sim.time - c.senses.hurtAt < 0.4 && hp(me) < 50;
+      if ((close && me.interaction.progress < 2.5) || (heavy && bleed > 8)) {
+        c.memory.brokeOffAt = sim.time;
+        return plan('revive', `breaking off ${t.name}'s revive to fight back`, { look: recent[0] ? head(recent[0].pos) : null });
+      }
+      return plan('revive', `reviving ${t.name}`, { revive: t.id, fire: false, look: recent[0] ? head(recent[0].pos) : T.up(t.pos, 0.5) });
+    }
+    const travel = hdistance(me.pos, t.pos) / 6;
+    if (bleed < travel + 6.5) return approach(c, t, `${t.name} is bleeding out: going straight in`);
+    const body = T.up(t.pos, 0.56);
+    const watchers = recent.filter((th) => hdistance(th.pos, t.pos) < 9 || T.canShoot(sim, T.up(th.pos, T.STAND_EYE), body));
+    const w = watchers[0];
+    if (!w) return approach(c, t, `no one has a shot: going to revive ${t.name}`);
+
+    const eyes = recent.map((th) => T.up(th.pos, T.STAND_EYE));
+    if (ready(sim, me, 'tow')) {
+      if (!T.exposed(sim, eyes, T.up(me.pos, 1.2))) {
+        const tow = towPlan(sim, me, t);
+        if (tow.valid && tow.dest && !T.exposed(sim, eyes, T.up(tow.dest, 0.56))) {
+          return plan('revive', `towing ${t.name} out of their sightline`, {
+            fire: false, look: chestPos(t), cast: { kind: 'tow', points: [chestPos(t)], reason: 'rescue tow' },
+          });
+        }
+      }
+      const from = spot(c, 'tow', t.pos, 3, () => T.towSpot(sim, me.pos, t.pos, eyes));
+      if (from && bleed > travel + 9 && hdistance(me.pos, from) > 0.5 && hdistance(me.pos, from) < 14) {
+        return plan('revive', `finding cover to tow ${t.name} from`, { dest: from, stop: 0.3, sprint: true, look: chestPos(t) });
+      }
+    }
+    const screened = sim.time - c.memory.screenedAt < 9;
+    const far = watchers.find((th) => hdistance(th.pos, t.pos) > 6);
+    if (!screened && far && ready(sim, me, 'cloud')) {
+      const at = lerp(t.pos, far.pos, Math.min(0.5, 3 / hdistance(t.pos, far.pos)));
+      if (hdistance(me.pos, at) < 17 && throwSolution(sim, me, at, 'cloud')) {
+        return plan('revive', `screening ${t.name} with a cloud first`, {
+          look: head(far.pos), cast: { kind: 'cloud', points: [at], reason: 'rescue screen' },
+        });
+      }
+    }
+    // Still time: take a shooter off the angle from cover before kneeling down in front of them.
+    const m = c.memory;
+    if (m.clearFor !== t.id) {
+      m.clearFor = t.id;
+      m.clearSince = sim.time;
+    }
+    const outgunned = watchers.length > 1 && hp(me) < 120;
+    if (!screened && bleed > travel + 9 && (outgunned || (sim.time - m.clearSince < 5 && hp(me) > 70))) {
+      const range = Math.max(10, Math.min(24, hdistance(me.pos, w.pos)));
+      const pos = spot(c, 'clear', w.pos, 3, () => T.firingSpot(sim, lerp(me.pos, t.pos, 0.3), me.pos, w.pos, range, opts(c)));
+      return plan('revive', `clearing the angle on ${t.name} first`, { dest: pos ?? clone(me.pos), look: head(w.pos), strafe: true });
+    }
+    return approach(c, t, `slipping in on the hidden side of ${t.name}`);
+  },
+};
+
+const coverRescue: Behavior = {
+  goal: 'cover-rescue',
+  score(c) {
+    const r = c.squad.rescue;
+    return r && r.cover === c.me.id && c.me.life === 'alive' && c.sim.actor(r.target)?.life === 'downed' ? 420 : 0;
+  },
+  plan(c) {
+    const { me, sim } = c;
+    const t = sim.actor(c.squad.rescue!.target)!;
+    const th = c.threats[0];
+    if (th && sim.time - th.updatedAt < 6) {
+      const mid = lerp(t.pos, th.pos, Math.min(0.5, 6 / Math.max(1, hdistance(t.pos, th.pos))));
+      const p = spot(c, 'cover-rescue', th.pos, 3, () => T.firingSpot(sim, mid, me.pos, th.pos, gunRange(me), opts(c)));
+      return plan('cover-rescue', `covering the rescue of ${t.name}`, { dest: p, look: head(th.pos), strafe: true });
+    }
+    const d = hdir(t.pos, me.pos);
+    const away = d.x || d.z ? d : vec(1, 0, 0);
+    const p = spot(c, 'cover-rescue', t.pos, 4, () => T.standPoint(sim, t.pos.x + away.x * 3.5, t.pos.y, t.pos.z + away.z * 3.5));
+    const outward = c.senses.noise ?? vec(t.pos.x + away.x * 12, t.pos.y, t.pos.z + away.z * 12);
+    return plan('cover-rescue', `keeping watch over ${t.name}`, { dest: p, stop: 1, look: head(outward) });
+  },
+};
+
+const survive: Behavior = {
+  goal: 'survive',
+  score(c) {
+    if (c.me.life !== 'alive' || !underThreat(c)) return 0;
+    const h = hp(c.me);
+    if (h < 45) return 640;
+    if (h < 85 && bestConsumable(c.me)) return 560;
+    return c.me.weapons.every((w) => !w || w.ammo === 0) ? 520 : 0;
+  },
+  plan(c) {
+    const { me, sim } = c;
+    const th = c.threats[0];
+    const hidden = !T.exposed(sim, c.eyes, T.up(me.pos, me.move.crouched ? 0.8 : 1.5));
+    // Cover from everyone if there is any, else from the worst of them, else just give ground.
+    const p = th ? spot(c, 'survive', th.pos, 2.5, () => {
+      const all = T.findCover(sim, me.pos, c.eyes, opts(c));
+      if (all || !c.eyes.length) return all;
+      const back = hdir(th.pos, me.pos);
+      return T.findCover(sim, me.pos, c.eyes.slice(0, 1), opts(c))
+        ?? T.standPoint(sim, me.pos.x + back.x * 8, me.pos.y, me.pos.z + back.z * 8);
+    }) : null;
+    const near = th ? hdistance(me.pos, th.pos) : 99;
+    let cast: CastRequest | null = null;
+    const screen = th ? lerp(me.pos, th.pos, Math.min(0.5, 4 / near)) : null;
+    if (!hidden && !p && screen && near > 8 && ready(sim, me, 'cloud') && throwSolution(sim, me, screen, 'cloud')) {
+      cast = { kind: 'cloud', points: [screen], reason: 'blocking their view' };
+    } else if (p && ready(sim, me, 'bank') && sim.time - c.senses.hurtAt < 0.6 && Math.hypot(me.vel.x, me.vel.z) > 4) {
+      cast = { kind: 'bank', points: [T.up(p, 1.2)], reason: 'bank turn out of the line of fire' };
+    }
+    return plan('survive', hidden ? 'hurt: patching up behind cover' : 'hurt: falling back to cover', {
+      dest: p, stop: 0.5, crouch: true, sprint: !hidden && near > 8, look: th ? head(th.pos) : null,
+      heal: (hidden && near > 5) || near > 22, strafe: !p, cast,
+    });
+  },
+};
+
+const order: Behavior = {
+  goal: 'order',
+  score(c) {
+    const o = c.squad.order;
+    if (!o || c.me.life !== 'alive' || o.until <= c.sim.time || o.rejected.has(c.me.id) || o.author === c.me.id) return 0;
+    return 560;
+  },
+  plan(c) {
+    const { me, sim } = c;
+    const o = c.squad.order!;
+    const th = c.threats[0] && sim.time - c.threats[0].updatedAt < 6 ? c.threats[0] : null;
+    const watch = th ? head(th.pos) : null;
+    const why = `your call: ${o.kind}`;
+    switch (o.kind) {
+      case 'push': {
+        const p = th ? spot(c, 'order', th.pos, 2.5, () => T.firingSpot(sim, o.pos, me.pos, th.pos, 10, opts(c))) : null;
+        return plan('order', why, { dest: p ?? o.pos, stop: 2, sprint: true, look: watch, strafe: true, launch: true });
+      }
+      case 'hold':
+      case 'defend': {
+        const p = th
+          ? spot(c, 'order', th.pos, 4, () => T.firingSpot(sim, o.pos, me.pos, th.pos, gunRange(me), opts(c)))
+          : spot(c, 'order', o.pos, 8, () => T.standPoint(sim, o.pos.x + c.rng.range(-3, 3), o.pos.y, o.pos.z + c.rng.range(-3, 3)));
+        return plan('order', why, { dest: p ?? o.pos, stop: 1.2, sprint: hdistance(me.pos, o.pos) > 10, crouch: !th, look: watch, strafe: !!th });
+      }
+      case 'regroup': {
+        const author = sim.actor(o.author);
+        const at = author && author.life !== 'out' ? author.pos : o.pos;
+        return plan('order', 'your call: regrouping on you', { dest: clone(at), stop: 3, sprint: true, look: watch });
+      }
+      case 'danger': {
+        // Keep a respectful distance and watch the spot.
+        let dest: Vec3 | null = null;
+        if (hdistance(me.pos, o.pos) < 9) {
+          const d = hdir(o.pos, me.pos);
+          dest = T.standPoint(sim, o.pos.x + d.x * 10, me.pos.y, o.pos.z + d.z * 10);
+        }
+        return plan('order', 'your call: watching the danger mark', { dest, stop: 1, look: head(o.pos) });
+      }
+      default:
+        return plan('order', why, { dest: o.pos, stop: 1.5, sprint: hdistance(me.pos, o.pos) > 8, look: watch, launch: true });
+    }
+  },
+};
+
+/** Occasionally spend a gadget on a fight the bot can reason about. */
+function gadget(c: Ctx, t: Contact, role: Role): CastRequest | null {
+  const { me, sim, rng } = c;
+  if (!rng.chance(c.profile.gadgets * 0.14)) return null;
+  const d = hdistance(me.pos, t.pos);
+  const age = sim.time - t.updatedAt;
+  const clearOfAllies = (p: Vec3, r: number): boolean => c.allies.every((a) => hdistance(a.pos, p) > r) && hdistance(me.pos, p) > r;
+  if (!t.visible && age > 0.6 && age < 4 && d > 9 && d < 24 && ready(sim, me, 'frag') && clearOfAllies(t.pos, 7)) {
+    const at = T.up(t.pos, 0.2);
+    if (throwSolution(sim, me, at, 'frag')) return { kind: 'frag', points: [at], reason: 'flushing them out of cover' };
+  }
+  if (ready(sim, me, 'yard') && !t.visible && age < 4 && d < 13.5 && clearOfAllies(t.pos, 4)) {
+    const at = T.up(t.pos, 0.05);
+    if (canPlace(sim, me, 'yard', at)) return { kind: 'yard', points: [at], reason: 'dropping an echo yard on their last position' };
+  }
+  if (ready(sim, me, 'thread') && role === 'cover' && d > 9 && d < 30) {
+    const anchors = chokeAnchors(sim, me, t.pos);
+    if (anchors) return { kind: 'thread', points: anchors, reason: 'stringing a thread across their approach' };
+  }
+  if (ready(sim, me, 'spindle') && (!t.visible || d > 14)) {
+    const low = [me, ...c.allies].find((a) => a.life === 'alive' && hdistance(a.pos, me.pos) < 8 && a.shield < 35);
+    if (low) {
+      const at = groundToward(sim, me, low === me ? t.pos : low.pos, 2.5);
+      if (canPlace(sim, me, 'spindle', at)) return { kind: 'spindle', points: [at], reason: 'setting a dry dock for shields' };
+    }
+  }
+  if (ready(sim, me, 'gust') && role === 'mover' && d > 16 && d < 50 && canPlace(sim, me, 'gust', head(t.pos))) {
+    return { kind: 'gust', points: [head(t.pos)], reason: 'laying a gust lane toward them' };
+  }
+  return null;
+}
+
+const engage: Behavior = {
+  goal: 'engage',
+  score(c) {
+    const t = c.threats[0];
+    if (c.me.life !== 'alive' || !t) return 0;
+    if (!t.visible && c.sim.time - t.updatedAt > 7) return 0;
+    if (t.visible && hdistance(c.me.pos, t.pos) < 8) return 760;
+    return t.visible ? 480 : 400;
+  },
+  plan(c) {
+    const { me, sim, memory } = c;
+    const t = c.threats[0]!;
+    const role = c.squad.roles.get(me.id) ?? 'mover';
+    const prefer = Math.max(7, Math.min(24, gunRange(me)));
+    const from = hdir(t.pos, me.pos);
+    const at = (d: number): Vec3 => vec(t.pos.x + from.x * d, t.pos.y, t.pos.z + from.z * d);
+    const find = (): Vec3 | null => {
+      if (role === 'mover') return T.firingSpot(sim, at(prefer), me.pos, t.pos, prefer, opts(c));
+      if (role === 'cover') {
+        const far = Math.max(18, Math.min(30, prefer + 8));
+        return T.firingSpot(sim, hdistance(me.pos, t.pos) < far + 6 ? me.pos : at(far), me.pos, t.pos, far, opts(c));
+      }
+      const centre = c.allies.length ? c.allies[0]!.pos : c.squad.home;
+      const p = T.flankPoint(sim, t.pos, centre, memory.side, Math.max(10, Math.min(18, prefer + 4)));
+      return p ? T.firingSpot(sim, p, me.pos, t.pos, prefer, opts(c)) ?? p : T.firingSpot(sim, at(prefer), me.pos, t.pos, prefer, opts(c));
+    };
+    // Stay in place while the current spot still works; otherwise look again every few seconds.
+    let p = spot(c, `engage-${role}`, t.pos, t.visible ? 4.5 : 3, find);
+    let why = `${role}: ${role === 'flanker' ? 'working around their side' : role === 'cover' ? 'holding an angle' : 'pressing forward'}`;
+    // Nobody holds an empty angle for long (hearing them does not count): movers go first.
+    const push = !t.visible && sim.time - t.seenAt > (role === 'mover' ? 3 : 7);
+    if (push) {
+      p = clone(t.pos);
+      why = `${role}: closing on their last known position`;
+    }
+    const far = p ? hdistance(me.pos, p) : 0;
+    return plan('engage', why, {
+      dest: p, stop: push ? 2 : 0.6, look: head(t.pos), strafe: true,
+      sprint: !t.visible && far > 10, launch: role !== 'cover' && !t.visible && far > 14, cast: gadget(c, t, role),
+    });
+  },
+};
+
+const recover: Behavior = {
+  goal: 'recover',
+  score(c) {
+    const { me } = c;
+    if (me.life !== 'alive' || underThreat(c)) return 0;
+    if (me.heal) return 320;
+    return (me.shield < 50 || me.health < 75) && bestConsumable(me) ? 300 : 0;
+  },
+  plan(c) {
+    const { me, sim } = c;
+    const th = c.threats[0];
+    let dest: Vec3 | null = null;
+    if (th && T.exposed(sim, c.eyes, T.up(me.pos, 1.2))) {
+      dest = spot(c, 'recover', th.pos, 5, () => T.findCover(sim, me.pos, c.eyes, opts(c)));
+    }
+    return plan('recover', 'quiet moment: patching up', { dest, crouch: true, heal: true, look: th ? head(th.pos) : null });
+  },
+};
+
+const search: Behavior = {
+  goal: 'search',
+  score(c) {
+    if (c.me.life !== 'alive') return 0;
+    if (c.threats.length) return 200;
+    return c.senses.noise && c.sim.time - c.senses.noiseAt < 5 && hdistance(c.me.pos, c.senses.noise) < 45 ? 180 : 0;
+  },
+  plan(c) {
+    const t = c.threats[0];
+    const at = t ? t.pos : c.senses.noise!;
+    const why = t ? `checking where ${c.sim.actor(t.id)?.name ?? 'they'} was last ${t.source === 'sight' ? 'seen' : 'reported'}` : 'investigating a noise';
+    return plan('search', why, { dest: clone(at), stop: 3, look: head(at), launch: true });
+  },
+};
+
+/** The player if standing, else the steadiest bot: where stragglers return to. */
+function anchor(c: Ctx): Actor {
+  const human = c.allies.find((a) => a.human && a.life === 'alive');
+  if (human) return human;
+  let lead = c.me;
+  for (const a of c.allies) if (a.life === 'alive' && a.id < lead.id) lead = a;
+  return lead;
+}
+
+const regroup: Behavior = {
+  goal: 'regroup',
+  score(c) {
+    if (c.me.life !== 'alive') return 0;
+    const lead = anchor(c);
+    return lead !== c.me && hdistance(c.me.pos, lead.pos) > 28 ? 220 : 0;
+  },
+  plan(c) {
+    const lead = anchor(c);
+    const holster = c.sim.time > 12 && !c.senses.contacts.size;
+    return plan('regroup', `rejoining ${lead.human ? 'you' : lead.name}`, { dest: clone(lead.pos), stop: 5, sprint: true, holster, launch: true });
+  },
+};
+
+const advance: Behavior = {
+  goal: 'advance',
+  score: (c) => (c.me.life === 'alive' ? 100 : 0),
+  plan(c) {
+    const { me, sim } = c;
+    const lead = anchor(c);
+    const quiet = sim.time > 12 && !c.senses.contacts.size && sim.time - c.senses.noiseAt > 8;
+    if (lead === me) {
+      const dest = c.squad.objectiveFor(sim, me.pos);
+      return plan('advance', 'leading the squad forward', { dest: clone(dest), stop: 3, holster: quiet && hdistance(me.pos, dest) > 40, launch: true });
+    }
+    // Stagger behind the leader, left and right, so nobody stacks in a doorway.
+    const rank = c.allies.filter((a) => a.id < me.id && a !== lead && !a.human).length;
+    const f = flatForward(lead.yaw);
+    const r = flatRight(lead.yaw);
+    const side = rank % 2 ? 2.2 : -2.2;
+    const back = 3 + rank * 1.2;
+    const p = vec(lead.pos.x - f.x * back + r.x * side, lead.pos.y, lead.pos.z - f.z * back + r.z * side);
+    const dest = hdistance(me.pos, p) < 2.5 ? null : T.standPoint(sim, p.x, p.y, p.z) ?? clone(lead.pos);
+    const far = hdistance(me.pos, lead.pos);
+    const look = dest ? null : vec(me.pos.x + f.x * 10, me.pos.y + 1.5, me.pos.z + f.z * 10);
+    return plan('advance', `following ${lead.human ? 'you' : lead.name}`, { dest, stop: 1.5, sprint: far > 9, look, holster: quiet && far > 35, launch: far > 9 });
+  },
+};
+
+export const BEHAVIORS: readonly Behavior[] = [downed, evade, zone, revive, coverRescue, survive, order, engage, recover, search, regroup, advance];

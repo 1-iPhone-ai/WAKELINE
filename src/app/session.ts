@@ -118,10 +118,14 @@ export class Session {
     this.totals.set(id, t);
   }
 
+  /** Mode HUD text for the player, even while the camera follows somebody else. */
   hud(viewer: number): ModeHud {
-    const base = this.sim.rules.hud?.(this.sim, viewer) ?? { lines: [] };
+    const self = this.playerId ?? viewer;
+    const hud = this.sim.rules.hud?.(this.sim, self) ?? { lines: [] };
+    // A spectator has nothing to press.
+    const base = viewer === self ? hud : { ...hud, lines: [] };
     if (this.def.roundsToWin <= 1) return base;
-    const mine = this.sim.actor(viewer)?.squad ?? 0;
+    const mine = this.sim.actor(self)?.squad ?? 0;
     const other = mine === 0 ? 1 : 0;
     const score = `Round ${this.round} · ${this.score[mine] ?? 0}–${this.score[other] ?? 0}`;
     const o = this.outcome;
@@ -160,7 +164,8 @@ export class Session {
     const title = outcome === 'win' ? 'Victory' : outcome === 'draw' ? 'Draw' : 'Defeat';
     const subtitle = this.def.roundsToWin > 1
       ? `${this.score[me?.squad ?? 0] ?? 0}–${this.score[me?.squad === 0 ? 1 : 0] ?? 0} · ${result.reason}`
-      : place !== undefined && squadCount > 2 ? `Placed ${place} of ${squadCount} · ${result.reason}` : result.reason;
+      : place !== undefined && squadCount > 2 ? `Placed ${place} of ${squadCount} · ${result.reason}`
+      : outcome === 'loss' && result.reason === 'Last squad standing' ? 'Your squad was eliminated' : result.reason;
     const minutes = Math.floor(this.time / 60);
     const stats = [
       { label: 'Duration', value: `${minutes}:${String(Math.floor(this.time % 60)).padStart(2, '0')}` },

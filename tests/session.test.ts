@@ -34,3 +34,17 @@ test('aim slowdown applies only to a visible enemy, never through solid cover', 
   assert.equal(look(1), 1);
   assert.ok(look(2) < 0.6);
 });
+
+test('round banner and score stay the player’s own while spectating an opponent', () => {
+  const s = new Session({
+    mode: 'skirmish', seed: 3, specialist: 'skiff', difficulty: 'normal', wakes: true,
+    thirdParty: false, squads: 2, human: true,
+  });
+  for (const a of s.sim.actors) if (a.squad === 0) a.life = 'out';
+  s.step(emptyCommand());
+  const enemy = s.sim.actors.find((a) => a.squad === 1)!;
+  const hud = s.hud(enemy.id);
+  assert.equal(hud.banner, 'Round lost');
+  assert.match(hud.headline!, /0–1/);
+  assert.deepEqual(hud.lines, []);
+});

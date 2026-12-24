@@ -12,13 +12,32 @@ export interface Waypoint {
   action: NavAction;
   /** Cable or door id for those actions. */
   ref?: number;
+  /** Cable: let go when the ride reaches this parameter (0 or 1 means ride to the end). */
+  exit?: number;
+  /** Jump: distance from the previous waypoint to the takeoff edge. */
+  takeoff?: number;
+  /** Mantle or vault: yaw to face when pressing jump. */
+  yaw?: number;
+  /** Drop: there is something overhead on the way out, so crouch. */
+  crouch?: boolean;
+}
+
+export interface PathOptions {
+  /** Only walking, crouching and open doorways (downed actors). */
+  walkOnly?: boolean;
 }
 
 export interface NavGraph {
-  /** Waypoints from `from` to `to`, or null when there is no route. */
-  findPath(from: Vec3, to: Vec3, avoid?: (p: Vec3) => number): Waypoint[] | null;
+  /**
+   * Waypoints from `from` to `to`, or null when there is no route. `avoid(p)` is the extra
+   * cost per meter walked near p (0 = safe, 1 doubles the cost, Infinity blocks). The point
+   * passed to it is reused between calls: copy it if you keep it.
+   */
+  findPath(from: Vec3, to: Vec3, avoid?: (p: Vec3) => number, opts?: PathOptions): Waypoint[] | null;
   /** The closest walkable point, or null. */
   nearest(p: Vec3): Vec3 | null;
+  /** Whether a route exists at all (no search, cheap). */
+  reachable(from: Vec3, to: Vec3): boolean;
 }
 
 export interface FollowOptions {
@@ -26,6 +45,8 @@ export interface FollowOptions {
   viewYaw: number;
   sprint: boolean;
   crouch: boolean;
+  /** Danger cost used when (re)planning, as in NavGraph.findPath. */
+  avoid?: (p: Vec3) => number;
 }
 
 export interface FollowResult {
@@ -49,6 +70,7 @@ export interface PathFollower {
 
 export interface NavStats {
   stalls: number;
+  /** Replans forced by trouble (stall, failed action, fall), not by a new destination. */
   replans: number;
   unexpectedFalls: number;
 }
