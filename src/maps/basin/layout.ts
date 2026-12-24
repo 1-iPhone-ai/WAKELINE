@@ -8,6 +8,8 @@ export type Point = readonly [number, number];
 export interface Segment {
   a: Point;
   b: Point;
+  /** Raise a causeway's paint by this much, where it overlaps another's. */
+  lift?: number;
 }
 
 export interface Rect {

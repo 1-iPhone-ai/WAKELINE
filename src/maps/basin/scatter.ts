@@ -3,11 +3,12 @@
  * loose cover scattered so that no flat is wide enough to be featureless. The seed is fixed:
  * every build lays the same pieces, and they keep off districts and routes.
  */
+import { vec } from '../../core/math';
 import { Rng } from '../../core/rng';
-import { SLICK } from './kit';
-import type { Plot } from './kit';
+import { MapBuilder } from '../../world/map';
+import { Plot, SLICK } from './kit';
 import { CAUSEWAYS, CRADLE, FANS, GALLERIES, HULK, KILN, LANES, MARKET, SLUICE, STATIONS, TRENCHES, YARD } from './layout';
-import type { Rect, Segment } from './layout';
+import type { Point, Rect, Segment } from './layout';
 
 const SEED = 0x5a17;
 /** How close two loose pieces may come, how many places are tried, and how far out. */
@@ -16,13 +17,13 @@ const TRIES = 9000;
 const LIMIT = 252;
 
 /** Long mounds with walkable flanks: low high ground out in the open. x, z, axis of the crest, length. */
-const MOUNDS: readonly (readonly [number, number, 'x' | 'z', number])[] = [
+export const MOUNDS: readonly (readonly [number, number, 'x' | 'z', number])[] = [
   [-12, -80, 'x', 22], [82, 32, 'z', 20], [-78, 56, 'x', 20], [18, 92, 'z', 18],
   [-214, -206, 'x', 30], [222, -218, 'z', 30], [214, 204, 'x', 28], [-214, 208, 'z', 30],
   [-237, -62, 'z', 34], [238, 66, 'z', 26],
 ];
 /** Rows of hull ribs: x, z, axis of the keel. */
-const WRECKS: readonly (readonly [number, number, 'x' | 'z'])[] = [[-150, -235, 'x'], [150, 236, 'x'], [-238, 148, 'z'], [236, -140, 'z']];
+export const WRECKS: readonly (readonly [number, number, 'x' | 'z'])[] = [[-150, -235, 'x'], [150, 236, 'x'], [-238, 148, 'z'], [236, -140, 'z']];
 
 const within = (r: Rect, x: number, z: number, margin: number): boolean =>
   x > r.x0 - margin && x < r.x1 + margin && z > r.z0 - margin && z < r.z1 + margin;
@@ -48,7 +49,7 @@ function free(x: number, z: number): boolean {
   );
 }
 
-function mound(p: Plot, x: number, z: number, axis: 'x' | 'z', length: number): void {
+export function mound(p: Plot, x: number, z: number, axis: 'x' | 'z', length: number): void {
   const half = length / 2;
   const top = 2.6;
   if (axis === 'x') {
@@ -67,7 +68,7 @@ function mound(p: Plot, x: number, z: number, axis: 'x' | 'z', length: number): 
 }
 
 /** Five pairs of standing ribs either side of a fallen keel. */
-function wreck(p: Plot, x: number, z: number, axis: 'x' | 'z'): void {
+export function wreck(p: Plot, x: number, z: number, axis: 'x' | 'z'): void {
   const alongX = axis === 'x';
   const at = (u: number, v: number): [number, number] => (alongX ? [x + u, z + v] : [x + v, z + u]);
   for (let i = -2; i <= 2; i++) {
@@ -82,7 +83,7 @@ function wreck(p: Plot, x: number, z: number, axis: 'x' | 'z'): void {
   p.block(x, z, alongX ? 20 : 1.4, 1.2, alongX ? 1.4 : 20, 'steel');
 }
 
-function piece(p: Plot, rng: Rng, x: number, z: number): void {
+export function piece(p: Plot, rng: Rng, x: number, z: number): void {
   const kind = rng.int(9);
   const axis = rng.chance(0.5) ? 'x' : 'z';
   const yaw = rng.range(0, Math.PI);
@@ -122,9 +123,19 @@ function piece(p: Plot, rng: Rng, x: number, z: number): void {
   }
 }
 
-export function scatter(p: Plot): void {
-  for (const [x, z, axis, length] of MOUNDS) mound(p, x, z, axis, length);
-  for (const [x, z, axis] of WRECKS) wreck(p, x, z, axis);
+/**
+ * Lay the mounds, wrecks and loose pieces, and return where the loose pieces went. A wider map
+ * can `omit` what would fall under its own districts and routes (hx and hz are half-sizes): an
+ * omitted piece still takes its turn of the random numbers, so every other piece stays put.
+ */
+export function scatter(p: Plot, omit: (x: number, z: number, hx: number, hz: number) => boolean = () => false): Point[] {
+  const sink = new Plot(new MapBuilder('omitted', 'omitted', { min: vec(), max: vec() }), p.ox, p.oz, []);
+  for (const [x, z, axis, length] of MOUNDS) {
+    if (!omit(x, z, axis === 'x' ? length / 2 : 7, axis === 'z' ? length / 2 : 7)) mound(p, x, z, axis, length);
+  }
+  for (const [x, z, axis] of WRECKS) {
+    if (!omit(x, z, axis === 'x' ? 15 : 5, axis === 'z' ? 15 : 5)) wreck(p, x, z, axis);
+  }
   const taken = (x: number, z: number): boolean =>
     MOUNDS.some(([mx, mz, axis, length]) => Math.abs(x - mx) < (axis === 'x' ? length / 2 : 7) + 4 && Math.abs(z - mz) < (axis === 'z' ? length / 2 : 7) + 4) ||
     WRECKS.some(([wx, wz, axis]) => Math.abs(x - wx) < (axis === 'x' ? 18 : 9) && Math.abs(z - wz) < (axis === 'z' ? 18 : 9));
@@ -137,6 +148,7 @@ export function scatter(p: Plot): void {
     const z = rng.range(-LIMIT, LIMIT);
     if (!free(x, z) || taken(x, z) || placed.some(([px, pz]) => Math.abs(px - x) < SPACING && Math.hypot(px - x, pz - z) < SPACING)) continue;
     placed.push([x, z]);
-    piece(p, rng, x, z);
+    piece(omit(x, z, 3.5, 3.5) ? sink : p, rng, x, z);
   }
+  return placed;
 }

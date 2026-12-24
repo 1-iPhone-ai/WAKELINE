@@ -33,12 +33,12 @@ interface Run {
 const inside = (r: { x0: number; z0: number; x1: number; z1: number }, x: number, z: number): boolean =>
   x > r.x0 && x < r.x1 && z > r.z0 && z < r.z1;
 
-const edges = (values: number[]): number[] => [...new Set(values.map((v) => Math.max(-HALF, Math.min(HALF, v))))].sort((a, b) => a - b);
+const edges = (values: number[], half: number): number[] => [...new Set(values.map((v) => Math.max(-half, Math.min(half, v))))].sort((a, b) => a - b);
 
 /** The floor as boxes: pits become lower floors, so nothing overlaps and nothing is buried twice. */
-function floor(b: MapBuilder, pits: readonly Pit[], patches: readonly Patch[]): void {
+function floor(b: MapBuilder, pits: readonly Pit[], patches: readonly Patch[], half: number): void {
   const rects = [...pits, ...patches];
-  const xs = edges([-HALF, HALF, ...rects.flatMap((r) => [r.x0, r.x1])]);
+  const xs = edges([-half, half, ...rects.flatMap((r) => [r.x0, r.x1])], half);
   let open: { x0: number; x1: number; runs: Run[]; key: string } | null = null;
   const flush = (): void => {
     if (!open) return;
@@ -50,7 +50,7 @@ function floor(b: MapBuilder, pits: readonly Pit[], patches: readonly Patch[]): 
     const x1 = xs[i + 1]!;
     const mx = (x0 + x1) / 2;
     const near = rects.filter((r) => mx > r.x0 && mx < r.x1);
-    const zs = edges([-HALF, HALF, ...near.flatMap((r) => [r.z0, r.z1])]);
+    const zs = edges([-half, half, ...near.flatMap((r) => [r.z0, r.z1])], half);
     const runs: Run[] = [];
     for (let k = 0; k + 1 < zs.length; k++) {
       const z0 = zs[k]!;
@@ -74,16 +74,28 @@ function floor(b: MapBuilder, pits: readonly Pit[], patches: readonly Patch[]): 
   flush();
 }
 
-/** Steep salt cliffs: too sheer to stand on, so nothing can be stranded up there. */
-function rim(b: MapBuilder): void {
-  const top = 13;
-  b.ramp(-HALF, 0, -HALF, HALF, top, -RIM, 'z-', 'ceramic', SLICK);
-  b.ramp(-HALF, 0, RIM, HALF, top, HALF, 'z+', 'ceramic', SLICK);
-  b.ramp(-HALF, 0, -RIM, -RIM, top, RIM, 'x-', 'salt', SLICK);
-  b.ramp(RIM, 0, -RIM, HALF, top, RIM, 'x+', 'salt', SLICK);
+/**
+ * Salt cliffs round the edge, rising from `foot` to `top` at `half`. The basin's own, at 45
+ * degrees, can still be walked up. Given a `wall`, the cliffs stand on an upright foot of that
+ * height (too high to step up, so walking into them stops you on the floor) and must rise more
+ * than they run above it, too sheer to climb. The east and west faces then run the full side:
+ * each corner is a gully that slides back down, with no end face to be caught against.
+ */
+function rim(b: MapBuilder, half: number, foot: number, top: number, wall: number): void {
+  const side = wall > 0 ? half : foot;
+  b.ramp(-half, wall, -half, half, top, -foot, 'z-', 'ceramic', SLICK);
+  b.ramp(-half, wall, foot, half, top, half, 'z+', 'ceramic', SLICK);
+  b.ramp(-half, wall, -side, -foot, top, side, 'x-', 'salt', SLICK);
+  b.ramp(foot, wall, -side, half, top, side, 'x+', 'salt', SLICK);
+  if (wall <= 0) return;
+  b.box(-half, 0, -half, half, wall, -foot, 'ceramic', SLICK);
+  b.box(-half, 0, foot, half, wall, half, 'ceramic', SLICK);
+  b.box(-half, 0, -foot, -foot, wall, foot, 'salt', SLICK);
+  b.box(foot, 0, -foot, half, wall, foot, 'salt', SLICK);
 }
 
-export function ground(b: MapBuilder, pits: readonly Pit[], patches: readonly Patch[]): void {
-  floor(b, pits, patches);
-  rim(b);
+/** A wider basin passes its own half-side, the inner foot of its cliffs and how they rise. */
+export function ground(b: MapBuilder, pits: readonly Pit[], patches: readonly Patch[], half = HALF, foot = RIM, top = 13, wall = 0): void {
+  floor(b, pits, patches, half);
+  rim(b, half, foot, top, wall);
 }

@@ -5,18 +5,29 @@
 import { SLICK, arch, door } from './kit';
 import type { Plot } from './kit';
 import { CAUSEWAYS, GALLERIES, LANES, STATIONS, TRENCHES } from './layout';
-import type { Segment, Trench } from './layout';
+import type { Point, Segment, Trench } from './layout';
 
 const TRENCH_DEPTH = 2.2;
 const GALLERY = 14;
 const GALLERY_STEP = 24;
 
-export function routes(p: Plot): void {
-  for (const s of CAUSEWAYS) causeway(p, s);
-  for (const s of LANES) lane(p, s);
-  galleries(p);
-  for (const t of TRENCHES) trench(p, t);
-  for (const [x, z] of STATIONS) {
+/** Everything the routes are laid from. */
+export interface Routes {
+  causeways: readonly Segment[];
+  lanes: readonly Segment[];
+  galleries: readonly Segment[];
+  trenches: readonly Trench[];
+  stations: readonly Point[];
+}
+
+const BASIN: Routes = { causeways: CAUSEWAYS, lanes: LANES, galleries: GALLERIES, trenches: TRENCHES, stations: STATIONS };
+
+export function routes(p: Plot, plan: Routes = BASIN): void {
+  for (const s of plan.causeways) causeway(p, s, plan.stations);
+  for (const s of plan.lanes) lane(p, s, plan.stations);
+  galleries(p, plan.galleries);
+  for (const t of plan.trenches) trench(p, t);
+  for (const [x, z] of plan.stations) {
     p.station(x, z);
     p.paint(x, z, 3.2, 3.2, 'teal', Math.PI / 4);
   }
@@ -37,32 +48,34 @@ function frame({ a, b }: Segment) {
   };
 }
 
-const nearStation = (x: number, z: number, radius: number): boolean => STATIONS.some(([sx, sz]) => Math.hypot(x - sx, z - sz) < radius);
+const nearStation = (stations: readonly Point[], x: number, z: number, radius: number): boolean =>
+  stations.some(([sx, sz]) => Math.hypot(x - sx, z - sz) < radius);
 
 /** Open and quick: paint, arrows, and only scattered cover well off the line. */
-function causeway(p: Plot, s: Segment): void {
+function causeway(p: Plot, s: Segment, stations: readonly Point[]): void {
   const f = frame(s);
   const mid = f.len / 2;
   // A paved strip with saffron kerbs: the fast way reads at a glance from the air.
   const [cx, cz] = f.at(mid);
-  p.paint(cx, cz, f.len, 7, 'concrete', f.along, 0, 0.06);
+  const lift = s.lift ?? 0;
+  p.paint(cx, cz, f.len, 7, 'concrete', f.along, lift, 0.06);
   for (const side of [-3.8, 3.8]) {
     const [x, z] = f.at(mid, side);
-    p.paint(x, z, f.len, 0.6, 'saffron', f.along, 0, 0.12);
+    p.paint(x, z, f.len, 0.6, 'saffron', f.along, lift, 0.12);
   }
   for (let t = 10, i = 0; t < f.len - 6; t += 22, i++) {
     const [x, z] = f.at(t);
-    p.chevron(x, z, i % 2 ? f.heading + Math.PI : f.heading, 'saffron', 0.06);
+    p.chevron(x, z, i % 2 ? f.heading + Math.PI : f.heading, 'saffron', 0.06 + lift);
   }
   for (let t = 9, i = 0; t < f.len - 4; t += 21, i++) {
     const [x, z] = f.at(t, i % 2 ? 7.5 : -7.5);
-    if (nearStation(x, z, 7)) continue;
+    if (nearStation(stations, x, z, 7)) continue;
     if (i % 3 === 2) p.obox(x, 1.15, z, 2.4, 2.3, 2, f.along, 'rust');
     else p.obox(x, 0.55, z, 4.2, 1.1, 0.6, f.along + (i % 2 ? 0.35 : -0.35), 'ceramic');
   }
   for (let t = 20; t < f.len; t += 44) {
     const [x, z] = f.at(t, 10.5);
-    if (!nearStation(x, z, 7)) pennant(p, x, z, 9, f.along);
+    if (!nearStation(stations, x, z, 7)) pennant(p, x, z, 9, f.along);
   }
 }
 
@@ -73,14 +86,14 @@ function pennant(p: Plot, x: number, z: number, height: number, yaw: number): vo
 }
 
 /** A wake lane: straight and clear down the middle, with things to duck behind at its sides. */
-function lane(p: Plot, s: Segment): void {
+function lane(p: Plot, s: Segment, stations: readonly Point[]): void {
   const f = frame(s);
   const [mx, mz] = f.at(f.len / 2);
   p.paint(mx, mz, f.len, 2.2, 'deck', f.along, 0, 0.06);
   p.paint(mx, mz, f.len, 0.45, 'teal', f.along, 0, 0.12);
   for (let t = 12, i = 0; t < f.len - 4; t += 17, i++) {
     const [x, z] = f.at(t, i % 2 ? 5.5 : -5.5);
-    if (nearStation(x, z, 6)) continue;
+    if (nearStation(stations, x, z, 6)) continue;
     if (i % 3 === 1) p.obox(x, 0.9, z, 3.2, 1.8, 1.6, f.along, 'concrete');
     else p.obox(x, 0.55, z, 3.6, 1.1, 0.6, f.along, i % 2 ? 'ceramic' : 'rust');
   }
@@ -90,9 +103,9 @@ function lane(p: Plot, s: Segment): void {
  * Roofed lengths of passage with staggered side openings and a baffle inside, so nothing sees
  * straight through. Crates at both ends step up to the roof; some have a door.
  */
-function galleries(p: Plot): void {
+function galleries(p: Plot, legs: readonly Segment[]): void {
   let n = 0;
-  for (const s of GALLERIES) {
+  for (const s of legs) {
     const f = frame(s);
     const count = Math.max(1, Math.floor((f.len + GALLERY_STEP - GALLERY) / GALLERY_STEP));
     const margin = (f.len - (count - 1) * GALLERY_STEP - GALLERY) / 2;
