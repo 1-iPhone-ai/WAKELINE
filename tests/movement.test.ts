@@ -6,6 +6,7 @@ import { canStand, clearAt } from '../src/sim/movement';
 import { wakeReady } from '../src/sim/wake';
 import { vec } from '../src/core/math';
 import { hspeed, makeSim, run, seconds } from './helpers';
+import { buildRangeMap } from '../src/maps/range';
 
 const FWD: [number, number] = [0, 1];
 
@@ -216,4 +217,18 @@ test('movement is identical across render frame rates (fixed step)', () => {
   const ref = drive(60);
   assert.deepEqual(drive(30), ref);
   assert.deepEqual(drive(120), ref);
+});
+
+test('running off the side of a ramp never freezes the runner', () => {
+  // Found by fuzzing: overhanging the ramp edge and moving down-slope, float noise made the sweep
+  // report an instant hit on every tick.
+  const sim = makeSim([{ pos: vec(3.829396125033093, 1.0011222694820177, 17.630052193179417) }], {}, undefined, buildRangeMap());
+  const a = sim.actors[0]!;
+  a.yaw = -0.787;
+  a.move.grounded = true;
+  Object.assign(a.move.groundNormal, { x: 0, y: 0.9778024140774094, z: -0.20952908873087345 });
+  Object.assign(a.vel, { x: 5.311913039003437, y: 0, z: -5.294674670465153 });
+  const from = { ...a.pos };
+  run(sim, seconds(0.5), () => ({ move: [0, 1], held: Btn.Sprint }));
+  assert.ok(Math.hypot(a.pos.x - from.x, a.pos.z - from.z) > 2, 'kept moving');
 });

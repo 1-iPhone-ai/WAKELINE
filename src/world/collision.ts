@@ -8,6 +8,8 @@ import type { Brush } from './brush';
 import { Flag } from './brush';
 
 const SURFACE_EPS = 0.001;
+/** A sweep that closes on a face by less than this is sliding along it, not entering it. */
+const PARALLEL_EPS = 1e-6;
 const CELL = 8;
 const KEY_OFFSET = 4096;
 const key = (cx: number, cz: number) => (cx + KEY_OFFSET) * 8192 + (cz + KEY_OFFSET);
@@ -134,7 +136,7 @@ export class CollisionWorld {
       const d2 = end.x * nx + end.y * ny + end.z * nz - dist;
       if (d2 > 0) getOut = true;
       if (d1 > 0) startOut = true;
-      if (d1 > 0 && (d2 >= SURFACE_EPS || d2 >= d1)) return;
+      if (d1 > 0 && (d2 >= SURFACE_EPS || d2 >= d1 - PARALLEL_EPS)) return;
       if (d1 <= 0 && d2 <= 0) continue;
       if (d1 > d2) {
         let f = (d1 - SURFACE_EPS) / (d1 - d2);
