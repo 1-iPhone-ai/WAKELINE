@@ -231,6 +231,8 @@ export interface Actor {
   /** Trios backpack capacity (stack slots). */
   backpack: number;
   stats: Stats;
+  /** Practice dummies are drawn differently but use the same hit volumes. */
+  appearance?: 'target';
 }
 
 export interface Projectile {

@@ -137,7 +137,7 @@ export class Sim {
       a.prevPitch = a.pitch;
     }
     this.rules.preStep?.(this, cmds);
-    const list: [Actor, Command][] = this.actors.map((a) => [a, cmds.get(a.id) ?? emptyCommand()]);
+    const list: [Actor, Command][] = this.actors.map((a) => [a, this.rules.scriptedCommand?.(this, a) ?? cmds.get(a.id) ?? emptyCommand()]);
     for (const [a, c] of list) {
       if (a.life === 'out') continue;
       applyLook(a, c);

@@ -42,6 +42,11 @@ export interface ModeRules {
   /** Create actors and the initial world state. */
   init(sim: Sim): void;
   preStep?(sim: Sim, cmds: ReadonlyMap<number, Command>): void;
+  /**
+   * Drive a specific actor from the mode itself (range demonstrator). It goes through the same
+   * movement and combat rules as any other command. Return null to leave the actor alone.
+   */
+  scriptedCommand?(sim: Sim, actor: Actor): Command | null;
   postStep?(sim: Sim): void;
   /** Extra interaction targets (loot, flight logs, launch stations...). */
   candidates?(sim: Sim, actor: Actor): InteractCandidate[];
