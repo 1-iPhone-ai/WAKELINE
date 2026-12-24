@@ -4,6 +4,7 @@ import type { ActionId, DeviceKind, Settings, SettingsStore } from '../config/se
 import type { Vec3 } from '../core/math';
 import type { Command } from '../sim/commands';
 import type { GameEvent } from '../sim/events';
+import type { ModeHud } from '../sim/mode';
 import type { Sim } from '../sim/sim';
 import type { Actor } from '../sim/types';
 import type { MapDef } from '../world/map';
@@ -169,6 +170,8 @@ export interface UiFrame {
   summary: MatchSummary | null;
   fps: number;
   debug: BotDebug | null;
+  /** Mode text from Session.hud(); may contain '{action}' placeholders for control glyphs. */
+  hud: ModeHud | null;
 }
 
 /** Implemented by `createUI(root, deps)` in src/ui/ui.ts. */
