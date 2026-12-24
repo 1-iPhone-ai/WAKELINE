@@ -161,6 +161,29 @@ export class Hints {
   }
 }
 
+/** The developer panel's text: squad, role, goal, what it replaced and when, and what the bot sees. */
+export function botReport(sim: HudFrame['sim'], debug: BotDebug, device: HudFrame['glyphs']['device']): string {
+  const home = sim.actors.find((a) => a.human)?.squad ?? 0;
+  const bot = sim.actors.find((a) => !a.human && a.name === debug.name);
+  const sees = debug.sees.map((id) => actorName(sim, id)).join(', ') || 'nobody';
+  const ago = `${Math.max(0, sim.time - debug.changedAt).toFixed(1)} s ago`;
+  const was = debug.previousGoal === null ? `no earlier goal, began ${ago}` : `was: ${debug.previousGoal}, switched ${ago}`;
+  const target = debug.target ? `${debug.target.x.toFixed(1)}, ${debug.target.z.toFixed(1)}` : 'none';
+  const keys = device === 'kbm'
+    ? `${codeLabel('BracketLeft', device)} ${codeLabel('BracketRight', device)} look through another bot`
+    : `Pause, Watch bots, then ${codeLabel('B4', device)} ${codeLabel('B5', device)}`;
+  return [
+    `${debug.name}${bot ? ` · ${squadStyle(bot.squad, home).name}` : ''} [${debug.role}]`,
+    `goal: ${debug.goal}`,
+    was,
+    `why: ${debug.reason}`,
+    `target: ${target}`,
+    `sees: ${sees}`,
+    `path: ${debug.path.length} points`,
+    keys,
+  ].join('\n');
+}
+
 /** fps / draw-call line, and the bot debug panel with its path drawn in the world. */
 export class Diagnostics {
   readonly el: HTMLElement;
@@ -169,6 +192,7 @@ export class Diagnostics {
   private readonly path = svg('<path fill="none"/>', '0 0 10 10', 'wl-debug-path wl-off');
   private statsAt = -1;
   private panelAt = -1;
+  private panelName = '';
 
   constructor() {
     this.path.removeAttribute('viewBox');
@@ -188,13 +212,11 @@ export class Diagnostics {
     setShown(this.panel, dev);
     setShown(this.path as unknown as HTMLElement, dev);
     if (!dev || !debug) return;
-    if (now - this.panelAt > 200) {
+    // At once for a newly watched bot, otherwise a few times a second.
+    if (debug.name !== this.panelName || now - this.panelAt > 200) {
       this.panelAt = now;
-      const sees = debug.sees.map((id) => actorName(f.sim, id)).join(', ') || 'nobody';
-      setText(
-        this.panel,
-        `${debug.name} [${debug.role}]\ngoal: ${debug.goal}\nwhy: ${debug.reason}\ntarget: ${debug.target ? `${debug.target.x.toFixed(1)}, ${debug.target.z.toFixed(1)}` : 'none'}\nsees: ${sees}\npath: ${debug.path.length} points`,
-      );
+      this.panelName = debug.name;
+      setText(this.panel, botReport(f.sim, debug, f.glyphs.device));
     }
     // Broken wherever a point is behind the camera, so no segment streaks across the screen.
     let d = '';

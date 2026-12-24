@@ -23,7 +23,7 @@ function scene(sim: Sim, viewer: Actor) {
   const textures = { get: () => new Texture() } as unknown as TextureLibrary;
   const devices = new Devices(new MeshBasicMaterial(), textures, clock, new Ribbons(clock), new ParticlePool(64, true, clock));
   const ctx: FrameContext = {
-    sim, viewer, hiddenId: viewer.id, viewerSquad: viewer.squad, spectating: false, camera: new PerspectiveCamera(),
+    sim, viewer, hiddenId: viewer.id, viewerSquad: viewer.squad, homeSquad: viewer.squad, spectating: false, camera: new PerspectiveCamera(),
     alpha: 1, dt: DT, time: 0, simTime: sim.time, settings: defaultSettings(), quality: QUALITY.medium,
   };
   const draw = (time: number) => {

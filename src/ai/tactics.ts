@@ -4,9 +4,9 @@
  */
 import { MOVE } from '../config/tuning';
 import type { Vec3 } from '../core/math';
-import { hdir, hdistance, lerp, vec } from '../core/math';
+import { closestSegmentT, distance, hdir, hdistance, lerp, vec } from '../core/math';
 import type { Rng } from '../core/rng';
-import { cloudBlocks } from '../sim/combat/vision';
+import { cloudBlocks, sightClear } from '../sim/combat/vision';
 import { clearAt } from '../sim/movement';
 import type { Sim } from '../sim/sim';
 import type { Circle } from '../sim/types';
@@ -28,6 +28,17 @@ export const canShoot = (sim: Sim, eye: Vec3, point: Vec3): boolean =>
   sim.world.lineClear(eye, point, Flag.Shot) && !cloudBlocks(sim, eye, point);
 
 export const exposed = (sim: Sim, eyes: readonly Vec3[], point: Vec3): boolean => eyes.some((e) => canShoot(sim, e, point));
+
+/** Metres of the segment from `a` to `b` that a sphere of radius `r` at `c` would cover. */
+export function chord(c: Vec3, r: number, a: Vec3, b: Vec3): number {
+  const len = distance(a, b);
+  if (len < 1e-6) return 0;
+  const mid = ((c.x - a.x) * (b.x - a.x) + (c.y - a.y) * (b.y - a.y) + (c.z - a.z) * (b.z - a.z)) / len;
+  const off = distance(a, c) ** 2 - mid * mid;
+  if (off >= r * r) return 0;
+  const half = Math.sqrt(r * r - off);
+  return Math.max(0, Math.min(len, mid + half) - Math.max(0, mid - half));
+}
 
 /** Walkable ground with room to stand near reference height `refY`. */
 export function standPoint(sim: Sim, x: number, refY: number, z: number): Vec3 | null {
@@ -101,9 +112,17 @@ export interface SpotOptions {
   others: readonly Vec3[];
   zone: Circle | null;
   rng: Rng;
+  /** Enemy Crosswind lanes known of, end to end: bad places to stand. */
+  lanes?: readonly (readonly [Vec3, Vec3])[];
+  /** Other hostile eyes to keep out of while fighting one place from a firing spot. */
+  hide?: readonly Vec3[];
 }
 
-const penalty = (p: Vec3, o: SpotOptions): number => crowd(p, o.others) * 3 + (outside(o.zone, p, 1) ? 25 : 0);
+const inLane = (p: Vec3, [a, b]: readonly [Vec3, Vec3]): boolean =>
+  hdistance(p, lerp(a, b, closestSegmentT(a, b, p))) < 2.5 && Math.abs(p.y - a.y) < 2;
+
+const penalty = (p: Vec3, o: SpotOptions): number =>
+  crowd(p, o.others) * 3 + (outside(o.zone, p, 1) ? 25 : 0) + (o.lanes?.some((l) => inLane(p, l)) ? 4 : 0);
 
 /** Nearest reachable spot where a crouched body is hidden from every threat eye. */
 export function findCover(sim: Sim, from: Vec3, threats: readonly Vec3[], o: SpotOptions): Vec3 | null {
@@ -151,6 +170,7 @@ export function firingSpot(
       let score = -Math.abs(d - prefer) * 0.16 - hdistance(from, p) * 0.18 - penalty(p, o) - (d < 5 ? 3 : 0);
       if (score + 2.5 <= bestScore || !canShoot(sim, up(p, STAND_EYE), head)) continue;
       if (!canShoot(sim, eye, up(p, 0.85))) score += 2.5;
+      for (const e of o.hide ?? []) if (canShoot(sim, e, up(p, 1.2))) score -= 2;
       if (score > bestScore && !walkable(sim, from, p)) score -= 3;
       if (score > bestScore) {
         bestScore = score;
@@ -182,7 +202,9 @@ export function towSpot(sim: Sim, from: Vec3, ally: Vec3, threats: readonly Vec3
       const a = (i * Math.PI) / 6;
       const p = standPoint(sim, ally.x + Math.cos(a) * r, ally.y, ally.z + Math.sin(a) * r);
       if (!p || Math.abs(p.y - ally.y) > 1.5 || hdistance(from, p) >= bestD) continue;
-      if (exposed(sim, threats, up(p, 1.2)) || !sim.world.lineClear(up(p, STAND_EYE), chest, Flag.Shot)) continue;
+      // The cable needs a clear run and the rigger a clear sight of the ally, clouds included.
+      const eye = up(p, STAND_EYE);
+      if (exposed(sim, threats, up(p, 1.2)) || !sightClear(sim, eye, chest) || !sim.world.lineClear(eye, chest, Flag.Shot)) continue;
       best = p;
       bestD = hdistance(from, p);
     }
@@ -191,7 +213,9 @@ export function towSpot(sim: Sim, from: Vec3, ally: Vec3, threats: readonly Vec3
 }
 
 /** A side of a downed ally to kneel at: hidden from the threats if possible, else nearest. */
-export function reviveSpot(sim: Sim, from: Vec3, ally: Vec3, threats: readonly Vec3[]): { pos: Vec3; safe: boolean } | null {
+export function reviveSpot(
+  sim: Sim, from: Vec3, ally: Vec3, threats: readonly Vec3[], bodies: readonly Vec3[] = [],
+): { pos: Vec3; safe: boolean } | null {
   let best: { pos: Vec3; safe: boolean } | null = null;
   let bestScore = -Infinity;
   const toward = hdir(ally, from);
@@ -199,6 +223,8 @@ export function reviveSpot(sim: Sim, from: Vec3, ally: Vec3, threats: readonly V
     const d = turned(toward.x || toward.z ? toward : vec(1, 0, 0), (i * Math.PI) / 4);
     const p = standPoint(sim, ally.x + d.x * 1.2, ally.y, ally.z + d.z * 1.2);
     if (!p || Math.abs(p.y - ally.y) > 1 || !sim.world.lineClear(up(p, 1.55), up(ally, 0.56), Flag.Shot)) continue;
+    // Somebody standing there would only push the reviver off it.
+    if (bodies.some((b) => hdistance(b, p) < MOVE.separationRadius)) continue;
     const safe = !exposed(sim, threats, up(p, 1.2));
     const score = (safe ? 6 : 0) - hdistance(from, p);
     if (score > bestScore) {

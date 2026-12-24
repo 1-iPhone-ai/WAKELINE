@@ -222,7 +222,8 @@ function winch(b: MapBuilder): void {
 
 /** Catwalk at y = 3.2 over the north edge of the deck, stairs at both ends. */
 function walkway(b: MapBuilder): void {
-  b.box(-18, 3, -29, 18, 3.2, -26, 'deck');
+  // Tagged as a deck: a ping at its edge, rail or the air over it marks its floor.
+  b.box(-18, 3, -29, 18, 3.2, -26, 'deck', SOLID_ALL, 'deck');
   for (const s of SIDES) {
     b.stairs(s * 24, 0, -29, s * 18, 3.2, -26, 'x+', 'deck');
     sideWall(b, s * 24, s * 18, 3.2, -26, -25.9);

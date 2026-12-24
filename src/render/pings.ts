@@ -180,6 +180,9 @@ export class Pings {
 
   update(ctx: FrameContext): void {
     const { sim, simTime, time, camera } = ctx;
+    // Reduced motion holds the pop and the pulsing ring still; reduced flashing also stops the flicker.
+    const still = ctx.settings.access.reducedMotion;
+    const steady = still || ctx.settings.access.reducedFlash;
     for (const v of this.views.values()) v.seen = false;
     for (const ping of sim.pings) {
       if (ping.squad !== ctx.viewerSquad || simTime >= ping.until) continue;
@@ -197,7 +200,7 @@ export class Pings {
       v.root.position.set(ping.pos.x, ping.pos.y, ping.pos.z);
       const age = Math.max(0, simTime - ping.born);
       const fade = Math.min(1, (ping.until - simTime) / 0.8) * (ping.lastKnown ? 0.65 : 1);
-      const pop = 1 + Math.max(0, 1 - age / 0.22) * 0.8;
+      const pop = still ? 1 : 1 + Math.max(0, 1 - age / 0.22) * 0.8;
       const distance = camera.position.distanceTo(v.root.position);
       // Icons hover above the spot; fixed screen size, lifted a little more when close.
       const lift = ping.kind === 'enemy' || ping.kind === 'ally' || ping.kind === 'revive' ? 2.15 : 1.15;
@@ -205,14 +208,14 @@ export class Pings {
       const size = 0.055 * pop;
       v.sprite.scale.set(size, size, 1);
       v.spriteMaterial.opacity = fade * (distance < 2.5 ? 0.45 : 1);
-      const pulse = (age * 1.1) % 1;
+      const pulse = still ? 0.35 : (age * 1.1) % 1;
       const ringSize = ping.lastKnown ? 1 : 0.8 + pulse * 0.7;
       v.ring.scale.set(ringSize, 1, ringSize);
       v.ring.position.y = 0.04;
       v.ring.visible = ping.kind !== 'ally';
       v.materials[0]!.opacity = fade * (ping.lastKnown ? 0.6 : 1 - pulse * 0.6);
       v.beam.scale.y = lift - 0.08;
-      v.materials[1]!.opacity = fade * (0.55 + Math.sin(time * 6) * 0.12);
+      v.materials[1]!.opacity = fade * (0.55 + (steady ? 0 : Math.sin(time * 6) * 0.12));
       v.beam.visible = !ping.lastKnown;
     }
     for (const [id, v] of this.views) {

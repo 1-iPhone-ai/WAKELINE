@@ -319,7 +319,7 @@ export class Characters {
     const blobs = ctx.quality.shadows !== 'dynamic';
 
     for (const a of sim.actors) {
-      const color = a.appearance === 'target' ? '#eaa33a' : squadStyle(a.squad, ctx.viewerSquad).color;
+      const color = a.appearance === 'target' ? '#eaa33a' : squadStyle(a.squad, ctx.homeSquad).color;
       const key = a.appearance === 'target' ? 'target' : `${a.specialist}:${color}:${highContrast ? 1 : 0}`;
       let v = this.views.get(a.id);
       if (v && v.key !== key) {
@@ -831,7 +831,7 @@ export class Characters {
       return;
     }
     if (!v.shield) {
-      v.shieldMaterial = shieldMaterial(squadStyle(a.squad, ctx.viewerSquad).color);
+      v.shieldMaterial = shieldMaterial(squadStyle(a.squad, ctx.homeSquad).color);
       v.shield = new Mesh(this.shieldGeometry, v.shieldMaterial);
       v.shield.position.set(0, 0.52, 0);
       v.shield.renderOrder = 7;

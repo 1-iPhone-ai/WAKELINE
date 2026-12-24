@@ -1,6 +1,9 @@
-/** Pause menu with a short movement reminder. */
+/** Pause menu with a short movement reminder and your specialist's kit. */
+import { SPECIALISTS } from '../../config/specialists';
 import { h } from '../dom';
 import { RichText } from '../glyphs';
+import { kitList } from '../kit';
+import { isBot } from '../match-info';
 import { button } from '../widgets';
 import { hintBar } from './common';
 import type { ScreenView, ShowData, UiContext } from './types';
@@ -15,12 +18,18 @@ const TIPS = [
 export function pauseScreen(ctx: UiContext, data: ShowData | undefined): ScreenView {
   const { app } = ctx.deps;
   const resume = button(ctx.nav, 'Resume', () => app.resume(), 'wl-primary');
+  // With the developer overlay on, the way into the bot view from a controller: there the bumpers step on.
+  const bots = button(ctx.nav, 'Watch bots', () => {
+    app.watchBots(app.watchedBot() === null ? 1 : 0);
+    app.resume();
+  });
   const menu = h(
     'div',
     'wl-menu-list',
     resume,
     button(ctx.nav, 'Restart', () => app.restart()),
     button(ctx.nav, 'Settings', () => ctx.show('settings')),
+    bots,
     button(ctx.nav, 'Quit to title', () => app.quitToMenu()),
   );
   const message = h('p', 'wl-pause-message', data?.message ?? '');
@@ -31,8 +40,11 @@ export function pauseScreen(ctx: UiContext, data: ShowData | undefined): ScreenV
 
   const tips = TIPS.map((t) => ({ text: t, rich: new RichText(h('li', '')) }));
   const tipCard = h('div', 'wl-card wl-tips', h('h3', '', 'Moving together'), h('ul', '', ...tips.map((t) => t.rich.el)));
+  // The specialist in play, which a change in settings does not swap until the next start.
+  const playing = ctx.frame()?.sim?.actors.find((a) => a.human)?.specialist ?? ctx.deps.store.settings.game.specialist;
+  const kitCard = h('div', 'wl-card wl-guide-card', h('h3', '', `Your kit · ${SPECIALISTS[playing].name}`), kitList(playing));
   const hints = hintBar(ctx, [['nav', 'Navigate'], ['confirm', 'Select'], ['back', 'Resume']]);
-  const el = h('section', 'wl-screen wl-dim wl-pause', h('div', 'wl-screen-center', card, tipCard), hints.el);
+  const el = h('section', 'wl-screen wl-dim wl-pause', h('div', 'wl-screen-center', card, tipCard, kitCard), hints.el);
   el.setAttribute('aria-label', 'Paused');
 
   const refresh = () => {
@@ -41,6 +53,8 @@ export function pauseScreen(ctx: UiContext, data: ShowData | undefined): ScreenV
     const hud = ctx.frame()?.hud;
     headline.textContent = hud?.headline && !hud.headline.includes('{') ? hud.headline : '';
     headline.classList.toggle('wl-off', !headline.textContent);
+    bots.classList.toggle('wl-off', !(ctx.deps.store.settings.game.devOverlay && ctx.frame()?.sim?.actors.some(isBot)));
+    bots.textContent = app.watchedBot() === null ? 'Watch bots' : 'Back to my view';
   };
   refresh();
   return {

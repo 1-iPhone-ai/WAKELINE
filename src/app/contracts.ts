@@ -67,7 +67,8 @@ export interface ViewModel {
 /** Meta actions that drive menus and overlays rather than the simulation. */
 export type UiIntent =
   | 'pause' | 'map' | 'inventory' | 'back' | 'confirm' | 'navUp' | 'navDown' | 'navLeft' | 'navRight'
-  | 'tabPrev' | 'tabNext' | 'resetRange' | 'spectatePrev' | 'spectateNext' | 'devOverlay' | 'restart';
+  | 'tabPrev' | 'tabNext' | 'resetRange' | 'spectatePrev' | 'spectateNext' | 'devOverlay' | 'restart'
+  | 'botPrev' | 'botNext';
 
 export interface RadialState {
   kind: 'ping' | 'heal' | 'throw';
@@ -155,6 +156,10 @@ export interface AppApi {
   settingsChanged(): void;
   availableModes(): ModeId[];
   spectate(delta: number): void;
+  /** Developer view: step through your own view and every bot; 0 returns to your own. */
+  watchBots(delta: number): void;
+  /** The bot whose eyes the developer view is using, or null. */
+  watchedBot(): number | null;
   /** Send an action with the next simulation step, also while an overlay is open. */
   act(action: CommandAction): void;
   /** Your squad is wiped: simulate the rest of the match as fast as the page stays responsive. */
@@ -211,6 +216,10 @@ export interface BotDebug {
   role: string;
   /** Why the bot last changed its mind. */
   reason: string;
+  /** The goal held before the current one, or null when there has been no other. */
+  previousGoal: string | null;
+  /** Sim time at which the current goal began. */
+  changedAt: number;
   path: Vec3[];
   target: Vec3 | null;
   sees: number[];

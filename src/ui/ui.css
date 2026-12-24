@@ -203,6 +203,27 @@
 .wl-root .wl-pause-message { margin-bottom: 0.8em; color: var(--warn); }
 .wl-tips { width: 23em; }
 .wl-tips li { margin: 0.55em 0; color: var(--ink-dim); line-height: 1.75; }
+/* A narrow window or a large interface size drops the movement tips to keep the kit on screen. */
+.wl-pause { container-type: size; }
+@container (max-width: 71em) {
+  .wl-pause .wl-tips { display: none; }
+}
+
+/* ------------------------------------------------------------------ specialist kit */
+
+.wl-guide { display: flex; flex-direction: column; gap: 0.55em; }
+.wl-guide dt { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.45em; }
+.wl-guide-slot { min-width: 6.4em; color: var(--spec); font-size: 0.7em; font-weight: 700; letter-spacing: 0.18em; text-transform: uppercase; }
+.wl-guide-name { font-weight: 700; }
+.wl-guide-time { margin-left: auto; color: var(--ink-dim); font-size: 0.78em; white-space: nowrap; }
+.wl-root .wl-guide dd { color: var(--ink-dim); font-size: 0.86em; line-height: 1.3; }
+.wl-guide-card { width: 22em; }
+.wl-guide-row { margin: 0.2em 0.6em 0.6em; padding: 0.45em 0.8em; border-left: 0.2em solid var(--line); }
+.wl-guide-panel { position: absolute; right: 3em; bottom: 3.6em; width: 22em; padding: 0.9em 1.1em; }
+.wl-card.wl-guide-panel h3 { font-size: 0.95em; }
+@container (max-width: 60em) {
+  .wl-guide-panel { display: none; }
+}
 
 /* ------------------------------------------------------------------ settings */
 
@@ -469,6 +490,11 @@
 .wl-snd .wl-arc-art path { fill: none; }
 .wl-snd { color: rgba(242, 236, 224, 0.92); }
 .wl-snd[data-kind="shot"] { color: #ffcf8a; }
+.wl-snd[data-kind="revive"] { color: #ff9f95; }
+.wl-snd[data-kind="gadget"] { color: #cdbcff; }
+.wl-snd[data-kind="blast"] { color: #ff8a4a; }
+.wl-snd[data-kind="cloud"] { color: #c3d0e0; }
+.wl-snd[data-kind="break"] { color: var(--shield); }
 .wl-tints, .wl-tint { position: absolute; inset: 0; }
 .wl-tint { opacity: 0; }
 .wl-tint-hurt[data-kind="health"] { background: radial-gradient(ellipse at center, transparent 52%, rgba(196, 30, 20, 0.85) 100%); }
@@ -486,7 +512,7 @@
 .wl-tick.wl-major:not(.wl-cardinal) { color: var(--ink-dim); transform: translateX(-50%) scale(0.8); }
 .wl-cmark { position: absolute; top: 1.5em; width: 1.15em; height: 1.15em; transform: translateX(-50%); }
 .wl-cmark svg { width: 100%; height: 100%; }
-.wl-cmark-ally i { display: block; width: 0.6em; height: 0.6em; margin: 0.25em auto; border-radius: 50%; background: var(--teal); box-shadow: 0 0 0 1px #000; }
+.wl-cmark-ally i { display: block; width: 0.6em; height: 0.6em; margin: 0.25em auto; border-radius: 50%; background: var(--squad, var(--teal)); box-shadow: 0 0 0 1px #000; }
 .wl-cmark-down { color: var(--danger); }
 .wl-cmark.wl-edge { opacity: 0.6; }
 .wl-obj-log { color: #ff8a2a; }
@@ -533,7 +559,7 @@
 .wl-feed-line { display: flex; align-items: center; gap: 0.55em; padding: 0.22em 0.9em 0.22em 0.55em; border-left: 0.22em solid var(--squad, var(--ink-dim)); background: linear-gradient(90deg, rgba(9, 17, 31, 0.76), rgba(9, 17, 31, 0.42)); font-size: 0.95em; transition: opacity 0.45s; }
 .wl-feed-line.wl-fading { opacity: 0; }
 .wl-feed-line.wl-tone-bad { border-left-color: var(--danger); }
-.wl-feed-line.wl-tone-good { border-left-color: var(--teal); }
+.wl-feed-line.wl-tone-good { border-left-color: var(--squad, var(--teal)); }
 .wl-feed-icon { width: 1.15em; height: 1.15em; flex: none; }
 .wl-feed-icon svg { width: 100%; height: 100%; }
 
@@ -561,6 +587,11 @@
 .wl-mate-status[data-tone="down"] { color: #ffa29b; font-weight: 700; }
 .wl-mate-status[data-tone="revive"] { color: var(--teal); font-weight: 700; }
 .wl-mate-status[data-tone="out"] { color: var(--ink-dim); }
+/* Spectating another squad: their colour and name, so it cannot be read as your own squad alive. */
+.wl-squad-head { display: flex; align-items: center; gap: 0.45em; padding: 0.15em 0.6em; border-left: 0.22em solid var(--squad); border-radius: 0 0.35em 0.35em 0; background: var(--panel); color: var(--squad); font-size: 0.86em; font-weight: 700; letter-spacing: 0.09em; text-transform: uppercase; }
+.wl-squad.wl-watched .wl-mate[data-life="alive"] { border-left-color: var(--squad); }
+.wl-mate-tag.wl-watched .wl-mk-icon i { border-top-color: var(--squad); }
+.wl-mate-tag.wl-watched .wl-mk-note { color: var(--squad); }
 
 .wl-segbar { display: flex; gap: 2px; height: 0.8em; }
 .wl-seg { position: relative; flex-basis: 0; overflow: hidden; background: rgba(0, 0, 0, 0.55); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14); }
@@ -622,6 +653,7 @@
 .wl-pip-icon svg { width: 100%; height: 100%; }
 .wl-pip-cool { position: absolute; inset: 0; border-radius: inherit; background: conic-gradient(rgba(2, 6, 14, 0.74) calc(var(--p, 0) * 360deg), transparent 0); }
 .wl-pip-time { position: absolute; font-size: 1.28em; font-weight: 800; }
+.wl-pip-live { position: absolute; bottom: calc(100% - 0.55em); left: 50%; padding: 0.1em 0.5em; border-radius: 0.6em; background: var(--spec); color: #0b1424; font-size: 0.74em; font-weight: 800; white-space: nowrap; transform: translateX(-50%); }
 .wl-pip .wl-key { position: absolute; bottom: -0.9em; font-size: 0.74em; }
 .wl-ability.wl-ready .wl-pip { border-color: var(--spec); box-shadow: 0 0 0.8em color-mix(in srgb, var(--spec) 55%, transparent); }
 .wl-ability.wl-ready .wl-pip-icon { color: var(--spec); }
@@ -800,4 +832,4 @@
 .wl-contrast .wl-hud { text-shadow: 0 0 2px #000, 0 0 2px #000, 0 0 4px #000; }
 
 .wl-still *, .wl-still *::before, .wl-still *::after { animation: none !important; transition: none !important; }
-.wl-calm .wl-outside, .wl-calm .wl-map-warning { animation: none; }
+.wl-calm .wl-outside, .wl-calm .wl-map-warning, .wl-calm .wl-obj-signal .wl-mk-icon { animation: none; }

@@ -5,6 +5,7 @@ import { SPECIALIST_IDS, SPECIALISTS } from '../../config/specialists';
 import type { SpecialistId } from '../../config/specialists';
 import { h } from '../dom';
 import { specialistIcon, wakeRibbon } from '../icons';
+import { kitList } from '../kit';
 import { button, choice } from '../widgets';
 import { hintBar } from './common';
 import type { ScreenView, UiContext } from './types';
@@ -67,6 +68,17 @@ export function titleScreen(ctx: UiContext): ScreenView {
     first ??= b;
   }
 
+  // What the chosen specialist does, beside the menu.
+  const kit = h('aside', 'wl-card wl-guide-panel');
+  kit.setAttribute('aria-label', 'Specialist kit');
+  const showKit = () => {
+    const s = SPECIALISTS[game().specialist];
+    if (kit.dataset.spec === s.id) return;
+    kit.dataset.spec = s.id;
+    kit.replaceChildren(h('h3', '', `${s.name} · ${s.title}`), kitList(s.id));
+  };
+  showKit();
+
   menu.append(h('div', 'wl-menu-label', 'Specialist'));
   const spec = choice<SpecialistId>(
     ctx.nav,
@@ -76,6 +88,7 @@ export function titleScreen(ctx: UiContext): ScreenView {
     (v) => {
       game().specialist = v;
       app.settingsChanged();
+      showKit();
     },
     specialistCard,
   );
@@ -92,13 +105,14 @@ export function titleScreen(ctx: UiContext): ScreenView {
     h('p', 'wl-tagline', 'Slide. Jump. Leave a wake your squad can ride.'),
     menu,
   );
-  const el = h('section', 'wl-screen wl-title', column, hints.el);
+  const el = h('section', 'wl-screen wl-title', column, kit, hints.el);
   el.setAttribute('aria-label', `${GAME_TITLE} main menu`);
   return {
     el,
     initial: () => first,
     refresh: () => {
       spec.refresh();
+      showKit();
       if (lastSub) lastSub.textContent = continueSub();
       if (triosSub) triosSub.textContent = blurb('trios');
       hints.refresh();

@@ -1,12 +1,13 @@
 /**
  * Browser smoke test on the production build with every external request blocked. Range: title,
- * keyboard and mouse, pause and settings, reset, then the same path with a simulated DualSense.
- * Breakwater: the rescue drill driven by keyboard and by controller, results, two retries, and a
- * skirmish through elimination and spectating. Trios: mark a landing, drop, loot, inventory,
- * elimination, skip to results and two retries by keyboard and mouse, then a drop by controller.
+ * keyboard and mouse, pause and settings, reset, then the same path with a simulated DualSense, and
+ * the whole intake course to its finish time by each of the two. Breakwater: the rescue drill driven
+ * by keyboard and by controller, results, two retries, and a skirmish through a firefight,
+ * elimination and spectating. Trios: mark a landing, drop, loot, inventory, elimination, skip to
+ * results and two retries by keyboard and mouse, then a drop by controller.
  * Writes screenshots to artifacts/smoke/ and exits non-zero on any failure.
  *
- *   npm run smoke            (builds first; pass --no-build to reuse dist/, --only=range|breakwater|trios)
+ *   npm run smoke            (builds first; pass --no-build to reuse dist/, --only=range|course|breakwater|trios)
  */
 import { mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -231,6 +232,271 @@ async function padRun() {
   await context.close();
 }
 
+// ---------------------------------------------------------------- the Range intake course
+
+/** A low render resolution keeps software rendering near real time, which the drain jump needs. */
+const COURSE_GAME = { viewport: { width: 960, height: 540 }, settings: { video: { quality: 'low', resolutionScale: 0.35 } } };
+
+const course = (page) =>
+  page.evaluate(() => {
+    const s = window.__wakeline.session;
+    const me = s.sim.actor(s.playerId);
+    const c = s.sim.rules.state.course;
+    return {
+      phase: c.phase, checkpoint: c.checkpoint, time: c.time, penalty: c.penalty, downed: c.downed.size,
+      pos: { ...me.pos }, holstered: me.holstered, ammo: me.weapons[me.active]?.ammo ?? 0, reloading: !!me.reload,
+      standing: s.sim.actors.filter((a) => a.name.startsWith('Course target') && a.life === 'alive').map((a) => a.id),
+    };
+  });
+
+/** Wait until the run is past `z` going north (on the ground if asked), or has dropped into the drain. */
+const reach = (page, z, grounded = false) =>
+  page.waitForFunction(([limit, onGround]) => {
+    const s = window.__wakeline.session;
+    const me = s.sim.actor(s.playerId);
+    return me.pos.y < -0.6 || (me.pos.z <= limit && (!onGround || me.move.grounded));
+  }, [z, grounded], { timeout: 30000, polling: 'raf' }).then(() => true, () => false);
+
+/**
+ * Jump on the very frame the runner reaches `z`, from inside the page: a round trip to the driver can
+ * take several frames, more than the run-up to the drain allows. `pad` presses Cross, `kbm` Space.
+ */
+const jumpAt = (page, z, device) =>
+  page.evaluate(([limit, how]) => new Promise((done) => {
+    const giveUp = performance.now() + 30000;
+    const watch = () => {
+      const s = window.__wakeline.session;
+      const me = s.sim.actor(s.playerId);
+      if (me.pos.z > limit && me.pos.y > -0.6 && performance.now() < giveUp) return void requestAnimationFrame(watch);
+      if (how === 'pad') window.__pad.buttons[0] = { pressed: true, value: 1 };
+      else for (const type of ['keydown', 'keyup']) window.dispatchEvent(new KeyboardEvent(type, { code: 'Space' }));
+      requestAnimationFrame(() => requestAnimationFrame(() => done()));
+    };
+    requestAnimationFrame(watch);
+  }), [z, device]);
+
+/**
+ * Tracks a target every frame from inside the page, as a hand would, leading its strafe; the trigger
+ * stays with the driver. Mouse look arrives as movement counts, a controller's as right stick.
+ */
+const track = (page, id, device) =>
+  page.evaluate(([i, how]) => {
+    const aim = { error: Infinity, down: false, live: true, ammo: 1, reloading: false, tick: 0 };
+    window.__aim = aim;
+    let last = performance.now();
+    const step = (now) => {
+      if (!aim.live) return;
+      const s = window.__wakeline.session;
+      const me = s.sim.actor(s.playerId);
+      const t = s.sim.actor(i);
+      const frame = Math.min(0.1, (now - last) / 1000); // the most the game turns or steps in one frame
+      last = now;
+      aim.down = t.life !== 'alive';
+      aim.tick = s.sim.tick;
+      aim.ammo = me.weapons[me.active]?.ammo ?? 0;
+      aim.reloading = !!me.reload;
+      // Flight time, plus the middle of the next frame, when the turned shots go off.
+      const lead = Math.hypot(t.pos.x - me.pos.x, t.pos.z - me.pos.z) / 420 + 0.6 * frame;
+      const dx = t.pos.x + t.vel.x * lead - me.pos.x;
+      const dz = t.pos.z + t.vel.z * lead - me.pos.z;
+      const turn = Math.atan2(-dx, -dz) - me.yaw - me.recoilYaw;
+      const yaw = Math.atan2(Math.sin(turn), Math.cos(turn));
+      const pitch = Math.atan2(t.pos.y + 1.1 - (me.pos.y + me.move.eyeHeight), Math.hypot(dx, dz)) - me.pitch - me.recoilPitch;
+      aim.error = Math.hypot(yaw, pitch);
+      const scale = 0.85 * 0.72; // aiming down the carbine's sights slows the look
+      if (how === 'controller') {
+        // Undo the deadzones and response curve so one frame of stick closes most of the gap.
+        const x = (0.8 * yaw) / (Math.max(frame, 1 / 60) * scale * 3.6);
+        const y = (0.8 * pitch) / (Math.max(frame, 1 / 60) * scale * 2.4);
+        const want = Math.hypot(x, y);
+        const push = want > 1e-6 ? (0.09 + 0.87 * Math.min(1, want ** (1 / 1.8))) / want : 0;
+        window.__pad.axes = [0, 0, -x * push, -y * push];
+      } else {
+        const counts = 0.8 / (0.0022 * scale);
+        window.dispatchEvent(new MouseEvent('mousemove', { movementX: Math.round(-yaw * counts), movementY: Math.round(-pitch * counts) }));
+      }
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }, [id, device]);
+
+const untrack = (page) =>
+  page.evaluate(() => {
+    window.__aim.live = false;
+    if (window.__pad) window.__pad.axes = [0, 0, 0, 0];
+  });
+
+/** Turn on to each standing target and fire while the crosshair is on it. */
+async function shootCourseTargets(page, input) {
+  for (const id of (await course(page)).standing) {
+    await track(page, id, input.name);
+    const deadline = (await tickOf(page)) + 60 * 12;
+    for (;;) {
+      const aim = await page.evaluate(() => ({ ...window.__aim }));
+      if (aim.down || aim.tick > deadline) break;
+      if (aim.ammo === 0 && !aim.reloading) {
+        await input.fire(false);
+        await input.reload();
+      } else await input.fire(aim.error < 0.035);
+      await frames(page, 1);
+    }
+    await input.fire(false);
+    await untrack(page);
+  }
+}
+
+/** Keyboard and mouse: real keys and buttons, except the timed jump and the look, which automation
+ *  cannot deliver to a locked pointer. */
+function courseKeyboard(page) {
+  let firing = false;
+  return {
+    name: 'keyboard',
+    async start() {
+      await page.keyboard.press('Enter');
+    },
+    async run() {
+      await page.keyboard.down('ShiftLeft');
+      await page.keyboard.down('KeyW');
+      await reach(page, 21);
+      await page.keyboard.down('KeyC'); // slide down the ramp and stay low under the pipe
+      const jumped = jumpAt(page, -5.2, 'kbm'); // the drain: armed early, so no round trip can be late
+      await reach(page, 4.5);
+      await page.keyboard.up('KeyC');
+      await jumped;
+      await reach(page, -11, true);
+      await page.keyboard.up('ShiftLeft');
+      await reach(page, -20);
+      await page.keyboard.up('KeyW');
+    },
+    async draw() {
+      await page.mouse.down({ button: 'right' }); // held: aim down sights while shooting
+    },
+    async fire(on) {
+      if (on === firing) return;
+      firing = on;
+      if (on) await page.mouse.down();
+      else await page.mouse.up();
+    },
+    reload: () => page.keyboard.press('KeyR'),
+    async finish() {
+      await page.mouse.up({ button: 'right' });
+      await page.keyboard.down('KeyW');
+    },
+    async release() {
+      await page.mouse.up({ button: 'right' });
+      for (const key of ['KeyW', 'KeyC', 'ShiftLeft']) await page.keyboard.up(key);
+    },
+    reset: () => page.keyboard.press('Backspace'),
+  };
+}
+
+/** A simulated DualSense: left stick to run, L3 sprint, Circle crouch, Cross jump, triggers to shoot. */
+function courseController(page) {
+  const FORWARD = [0, -1, 0, 0];
+  const REST = [0, 0, 0, 0];
+  let firing = false;
+  /** Sets the buttons held, and the sticks when given; otherwise the sticks stay as they are. */
+  const set = (buttons, axes = null) =>
+    page.evaluate(([b, a]) => {
+      const p = window.__pad;
+      p.on = true;
+      for (const x of p.buttons) x.pressed = false, x.value = 0;
+      for (const i of b) p.buttons[i] = { pressed: true, value: 1 };
+      if (a) p.axes = a;
+    }, [buttons, axes]);
+  const tap = async (button, axes = null) => {
+    await set([button], axes);
+    await frames(page);
+    await set([], axes);
+    await frames(page);
+  };
+  return {
+    name: 'controller',
+    async start() {
+      await set([], REST);
+      await frames(page, 5);
+      await tap(0);
+    },
+    async run() {
+      await set([], FORWARD);
+      await frames(page);
+      await tap(10, FORWARD); // L3: sprint
+      await reach(page, 21);
+      await set([1], FORWARD);
+      const jumped = jumpAt(page, -5.2, 'pad');
+      await reach(page, 4.5);
+      await set([], FORWARD);
+      await jumped;
+      await set([], FORWARD);
+      await reach(page, -20);
+      await set([], REST);
+    },
+    async draw() {
+      firing = false;
+      await set([6], REST); // left trigger held: aim down sights while shooting
+    },
+    async fire(on) {
+      if (on === firing) return;
+      firing = on;
+      await set(on ? [6, 7] : [6]);
+    },
+    async reload() {
+      await set([6, 2]);
+      await frames(page);
+      await set([6]);
+    },
+    async finish() {
+      await set([], FORWARD);
+    },
+    release: () => set([], REST),
+    async reset() {
+      await set([8], REST); // View held resets the range
+      await simWait(page, 1);
+      await set([], REST);
+    },
+  };
+}
+
+/** The whole intake course through one input device, ending on the finished time. */
+async function courseRun(device) {
+  const { context, page, errors } = await openGame({ pad: device === 'controller', ...COURSE_GAME });
+  const input = device === 'controller' ? courseController(page) : courseKeyboard(page);
+  await input.start();
+  check(await until(page, () => window.__wakeline.session?.opts.mode === 'range' && window.__wakeline.screen === 'none'), `course (${device}): start the range`);
+  await sleep(1000);
+  let result = null;
+  // Software rendering can hitch at the drain, so there are three tries; what failed is printed.
+  for (let attempt = 1; attempt <= 3 && !(result?.phase === 'finished' && result.penalty === 0); attempt++) {
+    if (attempt > 1) {
+      await input.release();
+      await input.reset();
+      await until(page, () => window.__wakeline.session.sim.rules.state.course.phase === 'ready');
+      await sleep(500);
+    }
+    await input.run();
+    const atRange = await course(page);
+    if (atRange.phase === 'running' && atRange.pos.y > -0.6) {
+      await input.draw();
+      await simWait(page, 0.6);
+      await shootCourseTargets(page, input);
+      await input.finish();
+      await until(page, () => window.__wakeline.session.sim.rules.state.course.phase !== 'running');
+      await input.release();
+    }
+    result = await course(page);
+    if (result.phase !== 'finished' || result.penalty) {
+      console.log(`      try ${attempt}: ${result.phase}, checkpoint ${result.checkpoint}, ${result.downed}/3 targets, at z ${result.pos.z.toFixed(1)} y ${result.pos.y.toFixed(1)}`);
+    }
+  }
+  check(result.phase === 'finished', `course (${device}): through the pipe, over the drain and across the finish`);
+  check(result.downed === 3 && result.penalty === 0, `course (${device}): all three moving targets dropped`);
+  const shown = result.phase === 'finished' && (await page.getByText(/Course: \d+\.\d\d s/).first().isVisible());
+  check(shown, `course (${device}): the finished time is on screen (${result.time?.toFixed(2)} s)`);
+  await page.screenshot({ path: `${OUT}/course-${device}.png` });
+  check(errors.length === 0, `course (${device}): no console errors ${errors.slice(0, 3).join(' | ')}`);
+  await context.close();
+}
+
 const actor = (page, id) =>
   page.evaluate((i) => {
     const a = window.__wakeline.session?.sim.actor(i);
@@ -344,11 +610,16 @@ async function breakwaterDrill(device) {
     } else await page.keyboard.press('Backspace');
     return until(page, () => window.__wakeline.screen === 'none' && window.__wakeline.session.sim.tick < 100);
   };
-  // Enemy fire can spoil a try, so there are five; what failed is printed.
+  // Enemy fire or a stalled frame can spoil a try (this walk never shoots back), so there are
+  // eight; what failed is printed.
   let revived = false;
   let tries = 0;
-  while (!revived && tries < 5) {
-    if (tries++) await restart();
+  while (!revived && tries < 8) {
+    // The seed is fixed, so each retry also sets off a little later: otherwise it can play out alike.
+    if (tries++) {
+      await restart();
+      await simWait(page, 0.5 * (tries - 1));
+    }
     const arrived = await walkRoute(page, drive);
     revived = arrived && (await reviveMarlo(
       page,
@@ -386,16 +657,59 @@ async function breakwaterDrill(device) {
   await context.close();
 }
 
+/**
+ * Catch a live exchange: whoever owns the view (you, or the squadmate you watch) is standing and an
+ * enemy in view has just fired. Your own view is turned towards the shooting with the mouse.
+ */
+async function squadFight(page, shot) {
+  const deadline = (await tickOf(page)) + 150 * 60;
+  while ((await tickOf(page)) < deadline) {
+    const seen = await page.evaluate(() => {
+      const s = window.__wakeline.session;
+      if (!s || s.result) return { over: true };
+      const own = s.sim.actor(s.playerId);
+      const name = document.querySelector('.wl-elim-name')?.textContent;
+      const view = own.life === 'alive' ? own : s.sim.actors.find((a) => a.name === name);
+      if (view?.life !== 'alive') return null;
+      const eye = { x: view.pos.x, y: view.pos.y + view.move.eyeHeight, z: view.pos.z };
+      let best = null;
+      for (const a of s.sim.actors) {
+        if (a.squad === view.squad || a.life !== 'alive' || s.sim.time - a.lastShotAt > 0.5) continue;
+        const chest = { x: a.pos.x, y: a.pos.y + 1.1, z: a.pos.z };
+        if (!s.sim.world.lineClear(eye, chest, 4)) continue; // 4: blocks sight
+        const turn = Math.atan2(eye.x - chest.x, eye.z - chest.z) - view.yaw;
+        const yaw = Math.atan2(Math.sin(turn), Math.cos(turn));
+        if (!best || Math.abs(yaw) < Math.abs(best.yaw)) best = { enemy: a.name, yaw, own: view === own, away: Math.hypot(chest.x - eye.x, chest.z - eye.z) };
+      }
+      return best;
+    });
+    if (seen?.over) return null;
+    if (seen && Math.abs(seen.yaw) < 0.5) {
+      await page.screenshot({ path: shot });
+      return seen;
+    }
+    if (seen?.own) {
+      await page.evaluate((x) => window.dispatchEvent(new MouseEvent('mousemove', { movementX: x })), Math.round((-seen.yaw * 0.8) / 0.0022));
+    }
+    await frames(page, 2);
+  }
+  return null;
+}
+
 async function skirmishRun() {
   const { context, page, errors } = await openGame({ viewport: { width: 960, height: 540 }, query: '&quality=low' });
   await page.keyboard.press('ArrowDown');
   await page.keyboard.press('ArrowDown');
   await page.keyboard.press('Enter');
   check(await until(page, () => window.__wakeline.session?.opts.mode === 'skirmish' && window.__wakeline.screen === 'none'), 'skirmish: starts from the title');
-  // Walk out through the dock doorway, then stand in the open until eliminated.
-  await page.keyboard.down('KeyW');
-  await simWait(page, 2);
-  await page.keyboard.up('KeyW');
+  // Out through the dock doorway, right of the crates and on into the open, then stand until eliminated.
+  for (const [key, seconds] of [['KeyW', 2], ['KeyD', 2], ['KeyW', 4]]) {
+    await page.keyboard.down(key);
+    await simWait(page, seconds);
+    await page.keyboard.up(key);
+  }
+  const fight = await squadFight(page, `${OUT}/squad-fight.png`);
+  check(!!fight, `skirmish: a live squad fight in view (${fight ? `${fight.enemy} firing ${fight.away.toFixed(0)} m ${fight.own ? 'from you' : 'from your squadmate'}` : 'never seen'})`);
   const eliminated = await page
     .waitForFunction(() => window.__wakeline.screen === 'eliminated' || window.__wakeline.screen === 'results', null, { timeout: 300000, polling: 250 })
     .then(() => true, () => false);
@@ -784,6 +1098,10 @@ try {
   if (!only || only === 'range') {
     await keyboardRun();
     await padRun();
+  }
+  if (!only || only === 'range' || only === 'course') {
+    await courseRun('keyboard');
+    await courseRun('controller');
   }
   if (!only || only === 'breakwater') {
     await breakwaterDrill('keyboard');

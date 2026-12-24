@@ -106,7 +106,12 @@ export class Bot implements Member {
   private lastGiftAt = -100;
   private usedOn = -1;
   private reported = '';
+  /** Rescue jobs already announced to a downed player. */
+  private readonly promised = new Set<string>();
   why = 'just arrived';
+  /** The goal before the current one, and when the current one began (for the developer overlay). */
+  previousGoal: string | null = null;
+  changedAt = 0;
 
   constructor(
     readonly id: number, private readonly profile: Profile, private readonly rng: Rng,
@@ -116,12 +121,23 @@ export class Bot implements Member {
     this.steering = new Steering(nav, stats, rng);
     this.memory = {
       spot: null, spotGoal: '', spotAt: -100, spotThreat: vec(), side: rng.chance(0.5) ? 1 : -1, screenedAt: -100,
-      clearFor: -1, clearSince: 0, brokeOffAt: -100, rotating: 0,
+      clearFor: -1, clearSince: 0, brokeOffAt: -100, rotating: 0, follow: null,
     };
   }
 
   get goal(): string {
     return this.plan?.goal ?? 'idle';
+  }
+
+  /** Take a new plan (or none), noting when the goal changes. */
+  private adopt(sim: Sim, next: Plan | null): void {
+    const goal = next?.goal ?? 'idle';
+    if (goal !== this.goal) {
+      // Before the first decision there is no goal to have come from.
+      this.previousGoal = this.plan || this.previousGoal !== null ? this.goal : null;
+      this.changedAt = sim.time;
+    }
+    this.plan = next;
   }
 
   destination(): Vec3 | null {
@@ -153,7 +169,7 @@ export class Bot implements Member {
     cmd.actions.length = 0;
     if (me.life === 'out' || me.dive) {
       this.cast = null;
-      this.plan = null;
+      this.adopt(sim, null);
       this.engaged = -1;
       // The leader of a squad without a player picks the landing; the dive itself needs no input.
       this.drops.ride(sim, me, allies, cmd, this.rng);
@@ -241,8 +257,9 @@ export class Bot implements Member {
         best = b;
       }
     }
-    this.plan = best.plan(ctx);
-    this.why = this.plan.why;
+    const next = best.plan(ctx);
+    this.adopt(sim, next);
+    this.why = next.why;
     this.hot = eyes;
   }
 
@@ -256,11 +273,13 @@ export class Bot implements Member {
     if (alive && plan.fire && !channeling && !this.cast && !committed) {
       this.dealt.clear();
       for (const d of me.damageLog) if (sim.time - d.time < 4) this.dealt.set(d.from, (this.dealt.get(d.from) ?? 0) + d.amount);
-      target = chooseTarget(sim, me, this.senses.contacts, this.aim.target, this.dealt);
+      target = chooseTarget(sim, me, this.senses.contacts, this.aim.target, this.dealt, plan.focus);
       // Confirm it is still in view this very tick: aim never follows anyone through cover.
       if (target && !this.senses.track(sim, me, target)) target = null;
-      // Running out of the salt (or away from a frag) beats trading at range.
-      if (target && plan.sprint && (plan.goal === 'zone' || plan.goal === 'evade') && hdistance(me.pos, target.pos) > 18) target = null;
+      // Running out of the salt (or away from a frag) beats trading at range. While a wake is
+      // carrying us, only someone right on top of us is worth dropping out of it for.
+      const hurried = plan.goal === 'follow' && me.move.boost ? 8 : plan.goal === 'zone' || plan.goal === 'evade' ? 18 : Infinity;
+      if (target && plan.sprint && hdistance(me.pos, target.pos) > hurried) target = null;
       // Trios: a long pot shot only starts a fight nobody asked for.
       if (target && sim.rules.id === 'trios' && hdistance(me.pos, target.pos) > 55 && !provoked(sim, me, allies)) target = null;
     }
@@ -321,7 +340,11 @@ export class Bot implements Member {
         }
         if (!committed) this.steering.separate(sim, me, cmd, yaw, allies);
         this.steering.counter(me, cmd, yaw, this.senses.devices, !target);
-        if (sprint && !committed) this.steering.ride(sim, me, cmd, yaw, this.senses.wakes, this.hot);
+        if (sprint && !committed) {
+          const lane = this.steering.ride(sim, me, cmd, yaw, this.senses, this.hot, plan.goal === 'engage' || plan.goal === 'search');
+          // Look where the lane leads, or the head follows the route while the legs do not and the sprint drops.
+          if (lane !== null) this.travelYaw = this.faceYaw = lane;
+        }
         // Wakes are the squad's way of moving together, so bots make one whenever someone can use it.
         if (plan.launch && sprint && r.travelYaw !== null && this.rng.chance(0.08) && this.followed(me, allies, r.travelYaw)) {
           this.steering.maybeLaunch(sim, me, r.travelYaw);
@@ -514,6 +537,12 @@ export class Bot implements Member {
       cmd.actions.push({ type: 'say', ping: ack.order.ping, text: answer.text });
     }
     if (!squad.hasHuman || me.life !== 'alive') return;
+    if (squad.reclaimed !== null && squad.rescue?.rescuer === me.id && squad.rescue.target === squad.reclaimed) {
+      // The call was to cover: say so when that changes.
+      cmd.actions.push({ type: 'say', ping: null, text: `I'll get ${sim.actor(squad.reclaimed)!.name}` });
+      squad.reclaimed = null;
+    }
+    this.reportRescue(sim, me, squad, cmd);
     // Mark what is under the crosshair so the player sees the contact too.
     const o = this.engaged >= 0 ? sim.actor(this.engaged) : undefined;
     if (o && now - squad.lastPingAt > 7 && !sim.pings.some((p) => p.squad === me.squad && p.target === o.id)) {
@@ -529,6 +558,20 @@ export class Bot implements Member {
       squad.callout(sim, cmd, 'Need shields');
     }
     this.reportReturn(sim, me, squad, cmd);
+  }
+
+  /** Tell a downed player who is coming for them and who is watching over it. */
+  private reportRescue(sim: Sim, me: Actor, squad: Squad, cmd: Command): void {
+    const r = squad.rescue;
+    const t = r ? sim.actor(r.target) : undefined;
+    if (!r || !t?.human || t.life !== 'downed' || !t.down) return;
+    const job = r.rescuer === me.id ? 'rescuer' : r.cover === me.id ? 'cover' : null;
+    // A beat to take it in, and the one coming speaks first. A revive under way needs no promise.
+    if (!job || sim.time - t.down.downedAt < (job === 'rescuer' ? 0.5 : 1.3) || (job === 'rescuer' && t.revivedBy !== null)) return;
+    const key = `${t.id}:${t.down.downedAt}:${job}`;
+    if (this.promised.has(key)) return;
+    this.promised.add(key);
+    cmd.actions.push({ type: 'say', ping: null, text: job === 'rescuer' ? 'Coming to you' : 'Covering the pickup' });
   }
 
   /** Trios: tell the player when their flight log, or a squadmate's, is safe or being called in. */
@@ -550,6 +593,9 @@ export class Bot implements Member {
     const no = (text: string) => ({ text, accept: false });
     const rescue = squad.rescue;
     if (me.life === 'downed') return no('I am down');
+    const busy = rescue?.rescuer === me.id;
+    // Called away from a casualty the caller will now pick up: say who gets whom.
+    const theirs = squad.handOff?.ping === o.ping && rescue?.cover === me.id ? sim.actor(squad.handOff.target)?.name : undefined;
     const where = place(sim, o.pos);
     const salt = T.outside(T.safeCircle(sim, 5), o.pos, 0);
     let close = 0;
@@ -557,20 +603,23 @@ export class Bot implements Member {
     switch (o.kind) {
       case 'push':
         if (salt) return no(`Salt's over ${where}`);
+        if (busy) return no('Reviving first');
         if (me.health + me.shield < 70) return no('Hurt, need a second');
         if (close >= 2) return no('Too exposed, two on it');
         return yes('Pushing up');
       case 'hold':
       case 'defend':
         if (salt) return no(`Salt's taking ${where}`);
-        return yes(o.kind === 'hold' ? `Holding ${where}` : `Covering ${where}`);
+        if (busy) return no('Reviving first');
+        return yes(`${o.kind === 'hold' ? 'Holding' : 'Covering'} ${where}${theirs ? `, you get ${theirs}` : ''}`);
       case 'route':
       case 'door':
         if (salt) return no(`Salt's over ${where}`);
-        if (rescue?.rescuer === me.id) return no('Reviving first');
+        if (busy) return no('Reviving first');
+        if (theirs) return yes(`Covering ${where}, you get ${theirs}`);
         return yes(o.kind === 'door' ? 'On the door' : `Moving to ${where}`);
       case 'regroup':
-        return rescue?.rescuer === me.id ? no('Reviving first') : yes('On my way');
+        return busy ? no('Reviving first') : yes('On my way');
       case 'danger':
         return yes(`Watching ${where}`);
       case 'enemy': {
@@ -578,7 +627,7 @@ export class Bot implements Member {
         return yes(seen ? 'Got eyes on' : `Copy, ${where}`);
       }
       case 'revive':
-        if (rescue?.rescuer === me.id) return yes('Reviving, hang on');
+        if (busy) return yes('Reviving, hang on');
         if (rescue?.cover === me.id) return yes(`Covering ${where}`);
         return yes(hdistance(me.pos, o.pos) > 40 ? 'Too far, hold out' : 'Coming');
       case 'ammo': {

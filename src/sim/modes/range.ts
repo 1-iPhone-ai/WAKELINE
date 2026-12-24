@@ -82,11 +82,31 @@ export interface RangeState {
     solo: LaneRecord;
   };
   demo: { phase: DemoPhase; /** Countdown end while waiting, else -1. */ goAt: number };
-  lastDown: { distance: number; time: number } | null;
+  /** The last moving target the player dropped. */
+  lastDown: LastDown | null;
   skills: Set<Skill>;
 }
 
+export interface LastDown {
+  distance: number;
+  /** The gun that was firing, or null when it was not a gun. */
+  weapon: WeaponId | null;
+  /** Seconds from the first shot, misses included, and from the first hit. */
+  time: number;
+  fromHit: number;
+  shots: number;
+  /** Shots that landed (a blast counts once). */
+  hits: number;
+}
+
 export type RangeRules = ModeRules & { readonly state: RangeState };
+
+/** Ideal body hits and seconds from the first hit on full vitals: every shot lands at base damage. */
+export function idealDown(id: WeaponId): { hits: number; time: number } {
+  const w = WEAPONS[id];
+  const hits = Math.ceil((VITALS.health + VITALS.shield) / (w.damage * w.pellets));
+  return { hits, time: ((hits - 1) * 60) / w.rpm };
+}
 
 interface Target {
   id: number;
@@ -98,6 +118,8 @@ interface Target {
   respawnAt: number;
   lastHitAt: number;
   engagedAt: number;
+  /** Shots that have landed since the engagement began. */
+  hits: number;
 }
 
 const IDLE: Command = emptyCommand();
@@ -160,6 +182,8 @@ export function createRangeRules(setup: RulesSetup): RangeRules {
   let offCourseFor = 0;
   let drained = false;
   let banner: { text: string; until: number } | null = null;
+  /** The player's current spell of firing: a down, or a pause as long as a target takes to heal, ends it. */
+  let volley: { from: number; last: number; shots: number; weapon: WeaponId; target: number | null } | null = null;
 
   const say = (sim: Sim, text: string, seconds: number) => {
     banner = { text, until: sim.time + seconds };
@@ -517,18 +541,43 @@ export function createRangeRules(setup: RulesSetup): RangeRules {
   const readEvents = (sim: Sim): void => {
     let squadOut = false;
     for (const e of sim.events) {
-      if (e.t === 'hit' && e.attacker === PLAYER_ID) {
+      if (e.t === 'shot' && e.actor === PLAYER_ID) {
+        // Stray shots that hit nothing are forgotten after a short pause.
+        const pause = volley ? sim.time - volley.last : 0;
+        if (!volley || pause > TARGET_HEAL_DELAY || (volley.target === null && pause > 0.75)) {
+          volley = { from: sim.time, last: sim.time, shots: 0, weapon: e.weapon, target: null };
+        }
+        volley.last = sim.time;
+        volley.shots++;
+        volley.weapon = e.weapon;
+      } else if (e.t === 'hit' && e.attacker === PLAYER_ID) {
         const t = targetById(e.victim);
         if (!t) continue;
-        if (t.engagedAt < 0 || sim.time - t.lastHitAt > 1.5) t.engagedAt = sim.time;
+        // Turning to another target starts the count again from the latest shot.
+        if (volley && volley.target !== null && volley.target !== t.id) volley = { ...volley, from: volley.last, shots: 1 };
+        if (volley) volley.target = t.id;
+        // The target heals once left alone (postStep), which ends the engagement.
+        if (t.engagedAt < 0) {
+          t.engagedAt = sim.time;
+          t.hits = 0;
+          t.lastHitAt = -100;
+        }
+        if (t.lastHitAt !== sim.time) t.hits++;
         t.lastHitAt = sim.time;
       } else if (e.t === 'elim') {
         const t = targetById(e.victim);
         if (!t) continue;
         if (state.course.phase === 'running' && t.spec.course) state.course.downed.add(t.id);
         if (t.spec.distance !== undefined && t.engagedAt >= 0 && e.attacker === PLAYER_ID) {
-          state.lastDown = { distance: t.spec.distance, time: sim.time - t.engagedAt };
+          const fromHit = sim.time - t.engagedAt;
+          state.lastDown = {
+            distance: t.spec.distance, fromHit, hits: t.hits,
+            weapon: volley?.weapon ?? null,
+            time: volley ? Math.max(fromHit, sim.time - volley.from) : fromHit,
+            shots: volley ? Math.max(t.hits, volley.shots) : t.hits,
+          };
         }
+        if (e.attacker === PLAYER_ID) volley = null;
         t.engagedAt = -1;
       } else if (e.t === 'sound' && e.actor === PLAYER_ID) {
         if (e.kind === 'vault' || e.kind === 'mantle' || e.kind === 'climb') state.skills.add(e.kind);
@@ -615,7 +664,12 @@ export function createRangeRules(setup: RulesSetup): RangeRules {
 
     const lines = [courseLine, laneLine('With wake', state.lane.wake), laneLine('Alone', state.lane.solo)];
     if (where === 'Firing range' && state.lastDown) {
-      lines.push(`Last down: ${state.lastDown.distance} m in ${state.lastDown.time.toFixed(2)} s`);
+      const d = state.lastDown;
+      lines.push(`Last down: ${d.distance} m in ${d.time.toFixed(2)} s from first shot, ${d.hits}/${d.shots} hit`);
+      if (d.weapon) {
+        const ideal = idealDown(d.weapon);
+        lines.push(`First hit to down ${d.fromHit.toFixed(2)} s · ${WEAPONS[d.weapon].name} ideal ${ideal.time.toFixed(2)} s (${ideal.hits} hits)`);
+      }
     } else if (where === 'Skills yard') lines.push(`Moves: ${state.skills.size} of 5`);
 
     const shown = banner && sim.time < banner.until ? banner.text : undefined;
@@ -648,7 +702,7 @@ export function createRangeRules(setup: RulesSetup): RangeRules {
         a.appearance = 'target';
         if (!spec.shield) a.shield = a.maxShield = 0;
         sim.actors.push(a);
-        targets.push({ id, spec, offset: 0, velocity: 0, dir: i % 2 ? -1 : 1, turnAt: 0.6 + 0.23 * i, respawnAt: -1, lastHitAt: -100, engagedAt: -1 });
+        targets.push({ id, spec, offset: 0, velocity: 0, dir: i % 2 ? -1 : 1, turnAt: 0.6 + 0.23 * i, respawnAt: -1, lastHitAt: -100, engagedAt: -1, hits: 0 });
       });
     },
 

@@ -430,7 +430,7 @@ export class Effects {
     const reduced = ctx.settings.access.reducedFlash;
     const extra = ctx.settings.access.extraEffects;
     const viewerId = ctx.hiddenId;
-    const colorOf = (squad: number) => squadStyle(squad, ctx.viewerSquad).color;
+    const colorOf = (squad: number) => squadStyle(squad, ctx.homeSquad).color;
     for (const e of events) {
       switch (e.t) {
         case 'shot': {

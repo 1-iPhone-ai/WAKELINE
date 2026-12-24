@@ -148,22 +148,46 @@ function yardPreview(sim: Sim, a: Actor): AbilityPreview {
   const aim = aimPoint(sim, a, ABILITY.yardPlace, 10);
   const center = aim.normal ? addS(aim.point, aim.normal, 0.4) : aim.point;
   if (!sim.world.lineClear(eyePos(a), addS(center, vec(0, 0.5, 0), 1), Flag.Shot)) return invalid(base, 'No line of sight to that spot');
+  base.points = yardSpots(sim, center, a.yaw);
+  // All three or none: a short yard would cost the full recharge for less.
+  if (base.points.length < 3) return invalid(base, 'Not enough open ground');
+  return { ...base, valid: true };
+}
+
+/** Sensor spots around `center`: the usual triangle, else whatever open ground is left. */
+function yardSpots(sim: Sim, center: Vec3, yaw: number): Vec3[] {
+  const spot = (angle: number, r: number) =>
+    flatGround(sim, center.x + Math.cos(angle) * r, center.y + 2, center.z - Math.sin(angle) * r, 5);
   const points: Vec3[] = [];
   for (let i = 0; i < 3; i++) {
-    const angle = a.yaw + Math.PI / 2 + (i * Math.PI * 2) / 3;
-    for (const r of [ABILITY.yardSpread, ABILITY.yardSpread * 0.55]) {
-      const x = center.x + Math.cos(angle) * r;
-      const z = center.z - Math.sin(angle) * r;
-      const g = flatGround(sim, x, center.y + 2, z, 5);
-      if (g) {
-        points.push(g);
-        break;
-      }
+    const angle = yaw + Math.PI / 2 + (i * Math.PI * 2) / 3;
+    const g = spot(angle, ABILITY.yardSpread) ?? spot(angle, ABILITY.yardSpread * 0.55);
+    if (g) points.push(g);
+  }
+  if (points.length === 3) return points;
+  // Fill the gaps from a ring of other bearings and distances, each time taking the spot farthest
+  // from those already chosen.
+  const spare: Vec3[] = [];
+  for (const k of [1, 0.75, 0.55, 1.2, 0.35]) {
+    for (let i = 0; i < 24; i++) {
+      const g = spot(yaw + Math.PI / 2 + (i * Math.PI) / 12, ABILITY.yardSpread * k);
+      if (g) spare.push(g);
     }
   }
-  base.points = points;
-  if (points.length < 2) return invalid(base, 'Not enough open ground');
-  return { ...base, valid: true };
+  while (points.length < 3) {
+    let best: Vec3 | null = null;
+    let bestGap: number = ABILITY.yardMinGap;
+    for (const p of spare) {
+      const gap = points.reduce((m, q) => Math.min(m, distance(p, q)), Infinity);
+      if (gap >= bestGap && (best === null || gap > bestGap)) {
+        best = p;
+        bestGap = gap;
+      }
+    }
+    if (!best) break;
+    points.push(best);
+  }
+  return points;
 }
 
 /** The preview for the ability the actor is currently aiming, or null. */

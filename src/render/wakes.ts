@@ -55,7 +55,7 @@ export class Wakes {
       }
       const length = this.ribbons.resample(this.points, count);
       if (length < 0.4) continue;
-      const squad = squadStyle(w.squad, ctx.viewerSquad);
+      const squad = squadStyle(w.squad, ctx.homeSquad);
       const style = this.style;
       style.color = lin(squad.color);
       style.pattern = PATTERN[squad.pattern];

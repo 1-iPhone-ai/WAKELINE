@@ -1,4 +1,6 @@
 /** Facts about a match that the HUD, map and screens share, worked out from the sim. No DOM. */
+import { squadStyle } from '../config/teams';
+import type { SquadStyle } from '../config/teams';
 import { TRIOS } from '../config/tuning';
 import { hdistance } from '../core/math';
 import type { Vec3 } from '../core/math';
@@ -68,6 +70,42 @@ export function followTarget(sim: Sim, meId: number | null, current: number | nu
   const watched = current === null ? undefined : sim.actor(current);
   if (watched && (watched.life !== 'out' || sim.time - (watched.outAt ?? -Infinity) < SPECTATE_LINGER)) return current;
   return spectateTarget(sim, meId, current, 1);
+}
+
+/** Someone the bot director plays: not you, and not a range target. */
+export const isBot = (a: Actor): boolean => !a.human && a.appearance !== 'target';
+
+/**
+ * The developer view's next stop `delta` places on from `current`. The cycle is your own view (null)
+ * and then every bot still in the match, friend or foe, in id order.
+ */
+export function botViewTarget(sim: Sim, current: number | null, delta: number): number | null {
+  const stops = [null, ...sim.actors.filter(isBot).sort((a, b) => a.id - b.id)];
+  const from = Math.max(0, stops.findIndex((a) => a?.id === current));
+  const step = delta < 0 ? -1 : 1;
+  for (let n = 1; n <= stops.length; n++) {
+    const a = stops[(from + step * n + stops.length * n) % stops.length];
+    if (!a) return null;
+    if (a.life !== 'out') return a.id;
+  }
+  return null;
+}
+
+/** The developer view stays on its bot, moving on a moment after that bot is out. */
+export function followBot(sim: Sim, current: number | null): number | null {
+  if (current === null) return null;
+  const a = sim.actor(current);
+  if (a && (a.life !== 'out' || sim.time - (a.outAt ?? -Infinity) < SPECTATE_LINGER)) return current;
+  return botViewTarget(sim, current, 1);
+}
+
+/**
+ * The squad the squad panel lists while you see through `watched`'s eyes. It is yours until you
+ * spectate another one, which is then drawn in its own colour so it cannot pass for your own.
+ */
+export function panelSquad(sim: Sim, watched: Actor): { mine: boolean; style: SquadStyle } {
+  const home = sim.actors.find((a) => a.human)?.squad ?? watched.squad;
+  return { mine: watched.squad === home, style: squadStyle(watched.squad, home) };
 }
 
 // ---------------------------------------------------------------- flight logs and stations

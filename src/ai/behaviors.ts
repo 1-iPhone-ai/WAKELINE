@@ -3,6 +3,7 @@
  * picture and the public rules such as the salt front), scores the situation, and the winner
  * proposes a plan. Later modes can add looting or returns as further entries.
  */
+import { CLOUD } from '../config/tuning';
 import { WEAPONS } from '../config/weapons';
 import type { Vec3 } from '../core/math';
 import { clone, distance, flatForward, flatRight, hdir, hdistance, lerp, vec } from '../core/math';
@@ -13,8 +14,8 @@ import { sightClear } from '../sim/combat/vision';
 import { bestConsumable } from '../sim/combat/weapons';
 import type { Sim } from '../sim/sim';
 import { inReviveReach } from '../sim/squad/interact';
-import type { Actor, Circle } from '../sim/types';
-import { EFFECTIVE_RANGE, PREFERRED_RANGE } from './combat';
+import type { Actor, Circle, Device } from '../sim/types';
+import { atMark, EFFECTIVE_RANGE, PREFERRED_RANGE } from './combat';
 import { canPlace, chokeAnchors, groundToward, ready, throwSolution, towPlan } from './kit';
 import type { CastKind } from './kit';
 import { viewArc } from './perception';
@@ -42,6 +43,8 @@ export interface Plan {
   crouch: boolean;
   /** Where to watch when nothing is in view. */
   look: Vec3 | null;
+  /** A marked place this plan is about: enemies there come first. */
+  focus: Vec3 | null;
   fire: boolean;
   /** Sidestep while fighting from the destination. */
   strafe: boolean;
@@ -73,6 +76,8 @@ export interface Memory {
   brokeOffAt: number;
   /** Trios: the salt-front phase this bot has set off inward for, until it is inside the circle. */
   rotating: number;
+  /** A squadmate's wake being followed to a downed ally: its two ends, and until when to bother. */
+  follow: { target: number; from: Vec3; to: Vec3; creator: number; until: number } | null;
 }
 
 export interface Ctx {
@@ -110,14 +115,20 @@ export interface Behavior {
 
 export const plan = (goal: string, why: string, p: Partial<Plan> = {}): Plan => ({
   goal, why, dest: null, stop: 0.6, sprint: false, crouch: false, look: null, fire: true, strafe: false,
-  heal: false, revive: null, guard: false, holster: false, launch: false, cast: null, use: null, ...p,
+  heal: false, revive: null, guard: false, holster: false, launch: false, cast: null, use: null, focus: null, ...p,
 });
 
 const hp = (a: Actor): number => a.health + a.shield;
 /** Trios is played over a big map with loot: a few judgements differ from the arena modes. */
 const trios = (c: Ctx): boolean => c.sim.rules.id === 'trios';
 const head = (p: Vec3): Vec3 => T.up(p, 1.4);
-const opts = (c: Ctx): T.SpotOptions => ({ others: c.crowd, zone: c.zone, rng: c.rng });
+const opts = (c: Ctx): T.SpotOptions => ({
+  others: c.crowd, zone: c.zone, rng: c.rng, lanes: enemyLanes(c).map((g) => [g.pos, g.end!] as const),
+});
+
+/** Enemy Crosswind lanes this bot knows of and that have a little while left. */
+const enemyLanes = (c: Ctx): Device[] =>
+  c.sim.devices.filter((d) => d.kind === 'gust' && d.end !== null && d.squad !== c.me.squad && d.until - c.sim.time > 1 && c.senses.lanes.has(d.id));
 const gunRange = (a: Actor): number => {
   const w = a.weapons[a.active];
   return w ? PREFERRED_RANGE[w.id] : 12;
@@ -237,11 +248,36 @@ function approach(c: Ctx, t: Actor, why: string): Plan {
   if (inReviveReach(sim, me, t) && hdistance(me.pos, t.pos) <= 1.75) {
     return plan('revive', `reviving ${t.name}`, { revive: t.id, fire: false, look: watch ?? T.up(t.pos, 0.5) });
   }
-  const side = spot(c, 'revive', t.pos, 1, () => T.reviveSpot(sim, me.pos, t.pos, c.eyes)?.pos ?? null);
+  const side = spot(c, 'revive', t.pos, 1, () => {
+    const mates = sim.actors.filter((a) => a.squad === me.squad && a.id !== me.id && a.id !== t.id && a.life !== 'out');
+    return T.reviveSpot(sim, me.pos, t.pos, c.eyes, mates.map((a) => a.pos))?.pos ?? null;
+  });
   const far = hdistance(me.pos, t.pos);
   // Arrived beside them but still out of reach (a wall or ledge between): close right in.
   const dest = side && hdistance(me.pos, side) > 0.6 ? side : t.pos;
   return plan('revive', why, { dest: clone(dest), stop: dest === t.pos ? 1 : 0.3, sprint: far > 5, look: far < 6 ? watch : null });
+}
+
+/**
+ * Where to burst a rescue screen between the casualty and the shooter. A rigger with a tow to
+ * throw must still see them, so the cloud goes beyond them and, if it can, hides the rigger too.
+ */
+function screenPoint(c: Ctx, t: Actor, shooter: Vec3): Vec3 {
+  const { me, sim } = c;
+  const toward = (from: Vec3, d: number): Vec3 => lerp(from, shooter, Math.min(0.9, d / hdistance(from, shooter)));
+  if (me.specialist !== 'spool' || !ready(sim, me, 'tow')) return lerp(t.pos, shooter, Math.min(0.5, 3 / hdistance(t.pos, shooter)));
+  const eye = T.up(shooter, T.STAND_EYE);
+  const chest = chestPos(t);
+  const mine = eyePos(me);
+  // The cloud bursts about a metre above where the grenade comes to rest.
+  const blocks = (p: Vec3, a: Vec3, b: Vec3, margin: number): boolean => T.chord(T.up(p, 1), CLOUD.radius, a, b) > CLOUD.opaqueDepth + margin;
+  let fallback: Vec3 | null = null;
+  for (const p of [...[3, 4.6, 6, 8, 10].map((d) => toward(t.pos, d)), ...[4.6, 6, 8].map((d) => toward(me.pos, d))]) {
+    if (!blocks(p, eye, chest, 0.8) || blocks(p, mine, chest, -0.4)) continue;
+    if (blocks(p, eye, T.up(me.pos, 1.2), 0.8)) return p;
+    fallback ??= p;
+  }
+  return fallback ?? toward(t.pos, CLOUD.radius + 0.4);
 }
 
 const revive: Behavior = {
@@ -280,7 +316,8 @@ const revive: Behavior = {
 
     const eyes = recent.map((th) => T.up(th.pos, T.STAND_EYE));
     if (ready(sim, me, 'tow')) {
-      if (!T.exposed(sim, eyes, T.up(me.pos, 1.2))) {
+      // The cast is quick: being in view only holds it back while the rigger is actually taking fire.
+      if (!T.exposed(sim, eyes, T.up(me.pos, 1.2)) || sim.time - c.senses.hurtAt > 2) {
         const tow = towPlan(sim, me, t);
         if (tow.valid && tow.dest && !T.exposed(sim, eyes, T.up(tow.dest, 0.56))) {
           return plan('revive', `towing ${t.name} out of their sightline`, {
@@ -296,7 +333,7 @@ const revive: Behavior = {
     const screened = sim.time - c.memory.screenedAt < 9;
     const far = watchers.find((th) => hdistance(th.pos, t.pos) > 6);
     if (!screened && far && ready(sim, me, 'cloud')) {
-      const at = lerp(t.pos, far.pos, Math.min(0.5, 3 / hdistance(t.pos, far.pos)));
+      const at = screenPoint(c, t, far.pos);
       if (hdistance(me.pos, at) < 17 && throwSolution(sim, me, at, 'cloud')) {
         return plan('revive', `screening ${t.name} with a cloud first`, {
           look: head(far.pos), cast: { kind: 'cloud', points: [at], reason: 'rescue screen' },
@@ -319,11 +356,73 @@ const revive: Behavior = {
   },
 };
 
+/**
+ * A squadmate's wake that leads to a downed ally: one perceived now that can still be caught, or
+ * the one already being followed. Null with anyone known to be waiting at the far end.
+ */
+function wakeTo(c: Ctx, t: Actor): { from: Vec3; to: Vec3; creator: number } | null {
+  const { me, sim, senses, memory } = c;
+  let found = memory.follow && memory.follow.target === t.id && memory.follow.until > sim.time ? memory.follow : null;
+  for (const w of sim.wakes) {
+    if (w.squad !== me.squad || w.creator === me.id || !senses.wakes.has(w.id) || w.until - sim.time < 1) continue;
+    const from = w.points[0]!;
+    const to = w.points[w.points.length - 1]!;
+    // Laid toward them, ending near them, still ahead of us and near enough to get onto.
+    if (hdistance(to, t.pos) > 12 || hdistance(to, t.pos) > hdistance(from, t.pos) - 3) continue;
+    if (hdistance(me.pos, t.pos) < hdistance(to, t.pos) + 4) continue;
+    if (w.points.every((p) => hdistance(me.pos, p) > (w.until - sim.time) * 7)) continue;
+    found = { target: t.id, from, to, creator: w.creator, until: sim.time + 6 };
+  }
+  if (!found || hdistance(me.pos, found.to) < 2.5) return null;
+  const { to } = found;
+  return c.threats.some((th) => sim.time - th.updatedAt < 5 && hdistance(th.pos, to) < 10) ? null : found;
+}
+
+const follow: Behavior = {
+  goal: 'follow',
+  score(c) {
+    const r = c.squad.rescue;
+    if (!r || c.me.life !== 'alive' || c.me.interaction || (r.rescuer !== c.me.id && r.cover !== c.me.id)) return 0;
+    const o = c.squad.order;
+    // Told to hold or defend somewhere: that stands, wake or no wake.
+    if (o && (o.kind === 'hold' || o.kind === 'defend') && o.until > c.sim.time && !o.rejected.has(c.me.id)) return 0;
+    const t = c.sim.actor(r.target);
+    if (!t || t.life !== 'downed' || !wakeTo(c, t)) return 0;
+    // Above a standing call and a distant fight; the rescuer goes this way rather than any other
+    // (short of going straight in for someone bleeding out).
+    return r.rescuer === c.me.id ? 735 : 600;
+  },
+  plan(c) {
+    const { me, sim, memory } = c;
+    const t = sim.actor(c.squad.rescue!.target)!;
+    const w = wakeTo(c, t)!;
+    const held = memory.follow;
+    memory.follow = {
+      target: t.id, from: clone(w.from), to: clone(w.to), creator: w.creator,
+      // The deadline runs from when this wake was first taken up.
+      until: held && held.target === t.id && hdistance(held.from, w.from) < 1 ? held.until : sim.time + 6,
+    };
+    // Get onto the near end of the ribbon first, then run its length: that is where the boost is.
+    const ahead = (me.pos.x - w.from.x) * (w.to.x - w.from.x) + (me.pos.z - w.from.z) * (w.to.z - w.from.z) > 0;
+    const dest = ahead || hdistance(me.pos, w.from) < 1.2 ? w.to : w.from;
+    const th = c.threats[0];
+    // Whatever position was held before is behind us now.
+    memory.spotGoal = '';
+    return plan('follow', `taking ${sim.actor(w.creator)?.human ? 'your' : 'the'} wake to ${t.name}`, {
+      dest: clone(dest), stop: 0.8, sprint: true, look: th ? head(th.pos) : null,
+    });
+  },
+};
+
 const coverRescue: Behavior = {
   goal: 'cover-rescue',
   score(c) {
     const r = c.squad.rescue;
-    return r && r.cover === c.me.id && c.me.life === 'alive' && c.sim.actor(r.target)?.life === 'downed' ? 420 : 0;
+    const t = r && r.cover === c.me.id && c.me.life === 'alive' ? c.sim.actor(r.target) : undefined;
+    if (!t || t.life !== 'downed') return 0;
+    // With the pickup happening (or about to), staying by it matters more than a distant fight.
+    const rescuer = c.sim.actor(r!.rescuer);
+    return t.revivedBy !== null || (rescuer && hdistance(rescuer.pos, t.pos) < 8) ? 500 : 420;
   },
   plan(c) {
     const { me, sim } = c;
@@ -339,6 +438,29 @@ const coverRescue: Behavior = {
     const p = spot(c, 'cover-rescue', t.pos, 4, () => T.standPoint(sim, t.pos.x + away.x * 3.5, t.pos.y, t.pos.z + away.z * 3.5));
     const outward = c.senses.noise ?? vec(t.pos.x + away.x * 12, t.pos.y, t.pos.z + away.z * 12);
     return plan('cover-rescue', `keeping watch over ${t.name}`, { dest: p, stop: 1, look: head(outward) });
+  },
+};
+
+/** The nearest way out of an enemy lane that is close enough to matter. */
+function laneExit(c: Ctx): Vec3 | null {
+  let best: Vec3 | null = null;
+  for (const g of enemyLanes(c)) if (hdistance(c.me.pos, g.end!) < 35 && (!best || hdistance(c.me.pos, g.end!) < hdistance(c.me.pos, best))) best = g.end;
+  return best;
+}
+
+/** A Crosswind lane carries its riders to a known place: whoever is covering holds it. */
+const watchLane: Behavior = {
+  goal: 'watch-lane',
+  score(c) {
+    if (c.me.life !== 'alive' || c.squad.roles.get(c.me.id) !== 'cover') return 0;
+    const r = c.squad.rescue;
+    if (r && (r.rescuer === c.me.id || r.cover === c.me.id)) return 0;
+    return laneExit(c) ? 450 : 0;
+  },
+  plan(c) {
+    const exit = laneExit(c)!;
+    const from = spot(c, 'watch-lane', exit, 4, () => T.firingSpot(c.sim, c.me.pos, c.me.pos, exit, gunRange(c.me), opts(c)));
+    return plan('watch-lane', 'covering the way out of their lane', { dest: from, stop: 0.8, look: head(exit) });
   },
 };
 
@@ -406,6 +528,24 @@ const order: Behavior = {
     const th = c.threats[0] && sim.time - c.threats[0].updatedAt < 6 ? c.threats[0] : null;
     const watch = th ? head(th.pos) : null;
     const why = `your call: ${o.kind}`;
+    // Calling the squad away from a casualty means the caller makes that pickup: a mark near it is
+    // to be covered from here, not walked out to.
+    const casualty = c.squad.handOff?.ping === o.ping && c.squad.rescue?.cover === me.id ? sim.actor(c.squad.handOff.target) : undefined;
+    if (casualty) {
+      const flank = c.eyes.filter((e) => !atMark(T.up(e, -T.STAND_EYE), o.pos));
+      const from = spot(c, 'order', o.pos, 4, () => {
+        const range = hdistance(me.pos, o.pos);
+        const where = { ...opts(c), hide: flank };
+        // Nowhere close by with a view of it: work toward the mark until there is.
+        return T.firingSpot(sim, me.pos, me.pos, o.pos, range, where)
+          ?? T.firingSpot(sim, lerp(me.pos, o.pos, 0.4), me.pos, o.pos, range * 0.6, where) ?? clone(o.pos);
+      });
+      // Cover means the marked place: its people first, and eyes on it rather than on a sighting elsewhere.
+      return plan('order', `your call: covering while you get ${casualty.name}`, {
+        dest: from ?? clone(me.pos), stop: 1.2, look: th && atMark(th.pos, o.pos) ? head(th.pos) : head(o.pos), strafe: !!th,
+        focus: o.pos,
+      });
+    }
     switch (o.kind) {
       case 'push': {
         const p = th ? spot(c, 'order', th.pos, 2.5, () => T.firingSpot(sim, o.pos, me.pos, th.pos, 10, opts(c))) : null;
@@ -416,7 +556,7 @@ const order: Behavior = {
         const p = th
           ? spot(c, 'order', th.pos, 4, () => T.firingSpot(sim, o.pos, me.pos, th.pos, gunRange(me), opts(c)))
           : spot(c, 'order', o.pos, 8, () => T.standPoint(sim, o.pos.x + c.rng.range(-3, 3), o.pos.y, o.pos.z + c.rng.range(-3, 3)));
-        return plan('order', why, { dest: p ?? o.pos, stop: 1.2, sprint: hdistance(me.pos, o.pos) > 10, crouch: !th, look: watch, strafe: !!th });
+        return plan('order', why, { dest: p ?? o.pos, stop: 1.2, sprint: hdistance(me.pos, o.pos) > 10, crouch: !th, look: watch, strafe: !!th, focus: o.pos });
       }
       case 'ammo':
       case 'regroup': {
@@ -432,7 +572,7 @@ const order: Behavior = {
           const d = hdir(o.pos, me.pos);
           dest = T.standPoint(sim, o.pos.x + d.x * 10, me.pos.y, o.pos.z + d.z * 10);
         }
-        return plan('order', 'your call: watching the danger mark', { dest, stop: 1, look: head(o.pos) });
+        return plan('order', 'your call: watching the danger mark', { dest, stop: 1, look: head(o.pos), focus: o.pos });
       }
       default:
         return plan('order', why, { dest: o.pos, stop: 1.5, sprint: hdistance(me.pos, o.pos) > 8, look: watch, launch: true });
@@ -585,7 +725,11 @@ const regroup: Behavior = {
     if (lead === c.me) return 0;
     const d = hdistance(c.me.pos, lead.pos);
     // In Trios the squad does not fight its own war while the player walks off.
-    if (trios(c) && lead.human && d > 60 && c.threats.every((t) => hdistance(c.me.pos, t.pos) > 25)) return 500;
+    if (trios(c) && lead.human) {
+      if (d > 60 && c.threats.every((t) => hdistance(c.me.pos, t.pos) > 25)) return 500;
+      // With nothing pressing, close up rather than linger over old sightings or patching up.
+      if (d > 30 && !underThreat(c) && c.threats.every((t) => hdistance(c.me.pos, t.pos) > 15 || c.sim.time - t.updatedAt > 4)) return 450;
+    }
     return d > 28 ? 220 : 0;
   },
   plan(c) {
@@ -620,4 +764,6 @@ const advance: Behavior = {
   },
 };
 
-export const BEHAVIORS: readonly Behavior[] = [downed, evade, zone, revive, coverRescue, survive, order, engage, recover, search, regroup, advance];
+export const BEHAVIORS: readonly Behavior[] = [
+  downed, evade, zone, revive, follow, coverRescue, survive, order, engage, watchLane, recover, search, regroup, advance,
+];

@@ -973,3 +973,14 @@ test('a trigger held into the next round stays quiet, however many steps its fir
     assert.equal(shots, 0, `${perFrame} step(s) a frame`);
   }
 });
+
+test('the developer view keys reach the app in play and over a spectator bar', () => {
+  const r = rig();
+  r.key('BracketRight');
+  assert.deepEqual(r.intents(), ['botNext']);
+  r.key('BracketLeft');
+  assert.deepEqual(r.intents(), ['botPrev']);
+  r.menu(true);
+  r.key('BracketRight');
+  assert.deepEqual(r.intents(), ['botNext']);
+});

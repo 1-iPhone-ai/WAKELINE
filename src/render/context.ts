@@ -43,6 +43,8 @@ export interface FrameContext {
   /** Actor whose body must not be drawn (-1 in the title orbit). */
   hiddenId: number;
   viewerSquad: number;
+  /** The squad painted as yours: the local player's, also while you watch through someone else. */
+  homeSquad: number;
   spectating: boolean;
   camera: PerspectiveCamera;
   alpha: number;

@@ -538,7 +538,7 @@ export class Devices {
 
     for (const v of this.views.values()) v.seen = false;
     for (const d of sim.devices) {
-      const style = squadStyle(d.squad, ctx.viewerSquad);
+      const style = squadStyle(d.squad, ctx.homeSquad);
       const mine = d.squad === ctx.viewerSquad;
       let v = this.views.get(d.id);
       if (!v) {

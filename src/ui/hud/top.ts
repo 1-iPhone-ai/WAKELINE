@@ -5,7 +5,7 @@ import type { PingMark } from '../../sim/types';
 import { clock, h, pulse, setClass, setShown, setStyle, setText, svg } from '../dom';
 import { RichText } from '../glyphs';
 import { arrowIcon, crossIcon, landingIcon, logIcon, pingIcon, stationIcon } from '../icons';
-import { zoneStatus } from '../match-info';
+import { panelSquad, zoneStatus } from '../match-info';
 import type { Objective } from '../match-info';
 import { screenBearing } from './types';
 import type { HudFrame } from './types';
@@ -73,10 +73,12 @@ export class Compass {
       if (p.squad !== f.me.squad) continue;
       this.place(f, this.pingMark(p), p.pos.x, p.pos.z);
     }
+    const { color } = panelSquad(f.sim, f.me).style;
     for (const a of f.sim.actors) {
       if (a.squad !== f.me.squad || a.id === f.me.id || a.life === 'out') continue;
       const downed = a.life === 'downed';
       const m = this.mark(`a${a.id}:${downed ? 'd' : 'a'}`, () => (downed ? crossIcon() : h('i')), downed ? 'wl-cmark-down' : 'wl-cmark-ally');
+      setStyle(m.el, '--squad', color);
       this.place(f, m, a.pos.x, a.pos.z);
     }
     for (const o of f.objectives) {

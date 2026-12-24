@@ -5,6 +5,7 @@ import { SPECIALIST_IDS, SPECIALISTS } from '../../config/specialists';
 import type { SpecialistId } from '../../config/specialists';
 import type { UiIntent } from '../../app/contracts';
 import { h, setText } from '../dom';
+import { kitList } from '../kit';
 import { button, choice, slider, toggle } from '../widgets';
 import type { Range, Widget } from '../widgets';
 import { bindingsTab } from './bindings';
@@ -151,19 +152,24 @@ export function settingsScreen(ctx: UiContext): ScreenView {
     flag('Damage numbers', () => a().damageNumbers, (v) => (a().damageNumbers = v));
     flag('Extra visual effects', () => a().extraEffects, (v) => (a().extraEffects = v), 'Screen tints and decorative particles.');
     flag('Ability descriptions on HUD', () => a().abilityDetails, (v) => (a().abilityDetails = v));
-    flag('Sound direction cues', () => a().soundIndicators, (v) => (a().soundIndicators = v), 'Arcs toward unseen footsteps and gunfire.');
+    flag('Sound direction cues', () => a().soundIndicators, (v) => (a().soundIndicators = v), 'Arcs toward unseen enemy footsteps, gunfire, revives, gadgets, blasts, clouds and breaking shields.');
   }
 
   function gameplayTab(): void {
     const g = () => store.settings.game;
     const blurb = h('span', 'wl-row-hint');
+    const kit = h('div', 'wl-guide-row');
     const setBlurb = () => {
       const s = SPECIALISTS[g().specialist];
-      setText(blurb, `${s.blurb} ${s.tactical.name} / ${s.ultimate.name}.`);
+      setText(blurb, s.blurb);
+      if (kit.dataset.spec === s.id) return;
+      kit.dataset.spec = s.id;
+      kit.replaceChildren(kitList(s.id));
     };
     setBlurb();
     extras.push(setBlurb);
     pick<SpecialistId>('Specialist', SPECIALIST_IDS.map((id) => [id, `${SPECIALISTS[id].name} · ${SPECIALISTS[id].title}`]), () => g().specialist, (v) => (g().specialist = v), blurb);
+    body.append(kit);
     pick<GameplaySettings['difficulty']>('Bot difficulty', [['easy', 'Easy'], ['normal', 'Normal'], ['hard', 'Hard']], () => g().difficulty, (v) => (g().difficulty = v), 'Reaction and aim only. Health and damage never change.');
     flag('Wakes', () => g().wakes, (v) => (g().wakes = v), 'Turn off to replay the same seed without wakes.');
     flag('Third-party attack', () => g().thirdParty, (v) => (g().thirdParty = v), 'Breakwater training: another squad arrives mid-fight.');
@@ -217,7 +223,7 @@ export function settingsScreen(ctx: UiContext): ScreenView {
 
     const modes = app.availableModes();
     pick<GameplaySettings['lastMode']>('Continue opens', modes.map((m) => [m, MODE_INFO[m].name]), () => g().lastMode, (v) => (g().lastMode = v));
-    flag('Developer overlay', () => g().devOverlay, (v) => (g().devOverlay = v), 'Bot goals, sight and routes. Keep it off for normal play.');
+    flag('Developer overlay', () => g().devOverlay, (v) => (g().devOverlay = v), 'Bot goals, sight and routes; [ ] or Watch bots on the pause menu to see through them. Keep it off for normal play.');
   }
 
   const BUILD: Record<Exclude<SettingsTab, 'bindings'>, () => void> = {

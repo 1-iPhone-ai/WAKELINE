@@ -10,6 +10,7 @@ import { clamp01, h, pulse, setClass, setShown, setStyle, setText } from '../dom
 import { fillKeycap } from '../glyphs';
 import { abilityIcon, itemIcon, specialistIcon, weaponIcon } from '../icons';
 import type { AbilityIconId } from '../icons';
+import { liveSeconds } from '../kit';
 import type { HudFrame } from './types';
 
 const SEGMENT = 25;
@@ -220,6 +221,7 @@ interface Pip {
   icon: HTMLElement;
   cool: HTMLElement;
   time: HTMLElement;
+  live: HTMLElement;
   key: HTMLElement;
   name: HTMLElement;
   desc: HTMLElement;
@@ -236,11 +238,13 @@ export class Abilities {
       const icon = h('span', 'wl-pip-icon');
       const cool = h('span', 'wl-pip-cool');
       const time = h('span', 'wl-pip-time');
+      // Seconds left of the device this ability has standing in the world.
+      const live = h('span', 'wl-pip-live wl-off');
       const key = h('kbd', 'wl-key');
       const name = h('span', 'wl-ability-name');
       const desc = h('span', 'wl-ability-desc');
-      const el = h('div', `wl-ability wl-${slot}`, h('div', 'wl-pip', icon, cool, time, key), name, desc);
-      return { el, icon, cool, time, key, name, desc, ready: true, shown: '' };
+      const el = h('div', `wl-ability wl-${slot}`, h('div', 'wl-pip', icon, cool, time, live, key), name, desc);
+      return { el, icon, cool, time, live, key, name, desc, ready: true, shown: '' };
     };
     this.pips = { tactical: make('tactical'), ultimate: make('ultimate') };
     this.el = h('div', 'wl-abilities', this.pips.tactical.el, this.pips.ultimate.el);
@@ -266,6 +270,9 @@ export class Abilities {
       const ready = left <= 0;
       setStyle(pip.cool, '--p', (Math.round(clamp01(left / def.cooldown) * 100) / 100).toString());
       setText(pip.time, ready ? '' : String(Math.ceil(left)));
+      const live = liveSeconds(f.sim, me.id, me.specialist, slot);
+      setShown(pip.live, live > 0);
+      if (live > 0) setText(pip.live, `${Math.ceil(live)}s left`);
       setClass(pip.el, 'wl-ready', ready);
       setClass(pip.el, 'wl-aiming', me.ability.preview === slot);
       fillKeycap(pip.key, f.glyphs.get(slot), f.glyphs.device);

@@ -100,7 +100,8 @@ export class Nav {
     }
     if (!el) return;
     if (document.activeElement !== el) el.focus({ preventScroll: true });
-    if (scroll) el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    // The whole row, so a hint under the label is not left half cut off.
+    if (scroll) (el.closest('[data-navrow]') ?? el).scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
 
   /** Keep focus valid: move to `preferred` (or the first control) if the focused one is gone. */

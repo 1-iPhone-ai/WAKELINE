@@ -12,7 +12,7 @@ import { activeWeapon } from '../sim/combat/weapons';
 import { zoomFor } from '../sim/items/inventory';
 import type { GameEvent } from '../sim/events';
 import type { Actor } from '../sim/types';
-import { followTarget, spectateTarget } from '../ui/match-info';
+import { botViewTarget, followBot, followTarget, spectateTarget } from '../ui/match-info';
 import { createUI } from '../ui/ui';
 import { aimSlowFactor } from './aim';
 import type { AppApi, BotDebug, InputContext, ModeId, UiIntent, ViewState } from './contracts';
@@ -46,6 +46,8 @@ export function startApp(canvas: HTMLCanvasElement, uiRoot: HTMLElement): void {
   let time = 0;
   let loadedMap = '';
   let spectateId: number | null = null;
+  /** Developer overlay: the bot whose eyes the camera uses instead of yours. */
+  let botView: number | null = null;
   let failed = false;
   let loading = false;
   let skipping = false;
@@ -97,6 +99,7 @@ export function startApp(canvas: HTMLCanvasElement, uiRoot: HTMLElement): void {
     paused = false;
     failed = false;
     spectateId = null;
+    botView = null;
     skipping = false;
     queued = [];
     useMap(session);
@@ -173,6 +176,7 @@ export function startApp(canvas: HTMLCanvasElement, uiRoot: HTMLElement): void {
       paused = false;
       failed = false;
       spectateId = null;
+      botView = null;
       skipping = false;
       queued = [];
       document.exitPointerLock?.();
@@ -201,8 +205,16 @@ export function startApp(canvas: HTMLCanvasElement, uiRoot: HTMLElement): void {
     },
     availableModes,
     spectate(delta) {
-      if (session) spectateId = spectateTarget(session.sim, session.playerId, spectateId, delta);
+      if (botView !== null) api.watchBots(delta);
+      else if (session) spectateId = spectateTarget(session.sim, session.playerId, spectateId, delta);
     },
+    watchBots(delta) {
+      if (!session) return;
+      botView = delta === 0 ? null : botViewTarget(session.sim, botView, delta);
+      // A button still held from switching must not act once you are back in your own view.
+      input.latch();
+    },
+    watchedBot: () => botView,
     act(action) {
       if (session && !session.result) queued.push(action);
     },
@@ -243,6 +255,12 @@ export function startApp(canvas: HTMLCanvasElement, uiRoot: HTMLElement): void {
   const route = (intent: UiIntent) => {
     if (intent === 'devOverlay') {
       store.settings.game.devOverlay = !store.settings.game.devOverlay;
+      if (botView !== null) api.watchBots(0);
+      return;
+    }
+    if (intent === 'botPrev' || intent === 'botNext') {
+      const screen = ui.current();
+      if (store.settings.game.devOverlay && (screen === 'none' || screen === 'eliminated')) api.watchBots(intent === 'botNext' ? 1 : -1);
       return;
     }
     if (ui.current() !== 'none' || !session) {
@@ -255,7 +273,7 @@ export function startApp(canvas: HTMLCanvasElement, uiRoot: HTMLElement): void {
     else if (intent === 'inventory') ui.show('inventory');
     else if (intent === 'resetRange' && (mode === 'range' || mode === 'drill')) api.restart();
     else if (intent === 'restart' && (mode === 'range' || mode === 'drill')) api.restart();
-    else if ((intent === 'spectatePrev' || intent === 'spectateNext') && spectateId !== null) {
+    else if ((intent === 'spectatePrev' || intent === 'spectateNext') && (spectateId !== null || botView !== null)) {
       api.spectate(intent === 'spectateNext' ? 1 : -1);
     }
   };
@@ -263,7 +281,8 @@ export function startApp(canvas: HTMLCanvasElement, uiRoot: HTMLElement): void {
   const viewState = (s: Session, alpha: number): ViewState => {
     if (!session) return { actorId: -1, alpha, yaw: 0, pitch: 0, spectating: false, cinematic: { t: time } };
     const me = s.playerId !== null ? s.sim.actor(s.playerId) : undefined;
-    const watching = spectateId !== null ? s.sim.actor(spectateId) : undefined;
+    const other = botView ?? spectateId;
+    const watching = other !== null ? s.sim.actor(other) : undefined;
     if (watching) {
       const yaw = watching.prevYaw + wrapAngle(watching.yaw - watching.prevYaw) * alpha;
       return { actorId: watching.id, alpha, yaw, pitch: watching.prevPitch + (watching.pitch - watching.prevPitch) * alpha, spectating: true };
@@ -282,6 +301,8 @@ export function startApp(canvas: HTMLCanvasElement, uiRoot: HTMLElement): void {
 
   /** Show results, spectating and returns as the match changes. */
   const followMatch = (s: Session) => {
+    // The developer view ends with the overlay.
+    botView = store.settings.game.devOverlay ? followBot(s.sim, botView) : null;
     for (const e of events) {
       if (e.t === 'round' && e.phase === 'start') {
         useMap(s);
@@ -315,7 +336,10 @@ export function startApp(canvas: HTMLCanvasElement, uiRoot: HTMLElement): void {
 
   /** The player's command for one step: the controls in play, overlay actions otherwise. */
   const command = (): Command | null => {
-    const cmd = ui.current() === 'none' ? input.command() : queued.length ? emptyCommand() : null;
+    let cmd = ui.current() === 'none' ? input.command() : null;
+    // Through a bot's eyes the controls are read, so nothing piles up, but not obeyed.
+    if (cmd && botView !== null) cmd = emptyCommand();
+    if (!cmd && queued.length) cmd = emptyCommand();
     if (cmd && queued.length) {
       cmd.actions.push(...queued);
       queued = [];

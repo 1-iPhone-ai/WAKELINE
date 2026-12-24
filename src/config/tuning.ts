@@ -32,7 +32,8 @@ export const MOVE = {
   coyoteTime: 0.1,
   jumpBufferTime: 0.12,
   stepHeight: 0.42,
-  groundSnap: 0.3,
+  /** A hair over the tallest stair riser (0.3 m, plus the collision skin): walking down stays grounded. */
+  groundSnap: 0.32,
   walkableNormalY: 0.7,
 
   radius: 0.35,

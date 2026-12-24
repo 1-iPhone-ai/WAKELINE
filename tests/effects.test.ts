@@ -25,7 +25,7 @@ test('a tracer is not stopped by a downed head that the shot passes', () => {
 
   const effects = new Effects({ get: () => new Texture() } as unknown as TextureLibrary, { value: 0 });
   const ctx: FrameContext = {
-    sim, viewer: shooter, hiddenId: shooter.id, viewerSquad: 0, spectating: false, camera: new PerspectiveCamera(),
+    sim, viewer: shooter, hiddenId: shooter.id, viewerSquad: 0, homeSquad: 0, spectating: false, camera: new PerspectiveCamera(),
     alpha: 1, dt: DT, time: 0, simTime: sim.time, settings: defaultSettings(), quality: QUALITY.medium,
   };
   const tracer = (pos: Vec3, dir: Vec3): number => {

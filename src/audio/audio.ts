@@ -24,6 +24,8 @@ interface Positional {
   cue: string;
   pos?: Vec3;
   gain: number;
+  /** Only this squad hears it: its marks and device reports, not something in the world. */
+  squad?: number;
 }
 
 export function cuesFor(e: GameEvent, sim: Sim | null): Positional[] {
@@ -81,6 +83,20 @@ export function cuesFor(e: GameEvent, sim: Sim | null): Positional[] {
       const a = sim?.actor(e.actor);
       return e.phase === 'start' && a ? [{ cue: 'weapon.reload', pos: a.pos, gain: 0.5 }] : [];
     }
+    case 'dryFire': {
+      const a = sim?.actor(e.actor);
+      return a ? [{ cue: 'weapon.dry', pos: a.pos, gain: 0.5 }] : [];
+    }
+    case 'wakeRide': {
+      const a = sim?.actor(e.rider);
+      return a ? [{ cue: 'wake.ride', pos: a.pos, gain: 0.6 }] : [];
+    }
+    case 'pickup':
+      return [{ cue: 'pickup', pos: e.pos, gain: 0.5 }];
+    case 'sensor':
+      return [{ cue: 'sensor.ping', pos: e.pos, gain: 0.6, squad: e.squad }];
+    case 'ping':
+      return [{ cue: 'ping', gain: 0.6, squad: e.squad }];
     default:
       return [];
   }
@@ -124,7 +140,7 @@ export function createAudio(baseUrl: string = './audio/'): AudioSystem {
       for (const e of events) {
         for (const c of cuesFor(e, sim)) {
           const buffer = buffers.get(c.cue);
-          if (!buffer) continue;
+          if (!buffer || (c.squad !== undefined && c.squad !== me?.squad)) continue;
           const src = ctx.createBufferSource();
           src.buffer = buffer;
           const gain = ctx.createGain();

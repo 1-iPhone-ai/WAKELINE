@@ -35,8 +35,7 @@ export class Drop {
   private readonly split = new Set<number>();
   /** Lowest point each faller reached lately, to catch a wedged dive. */
   private readonly watch = new Map<number, { y: number; at: number }>();
-  /** Squads that picked or landed in each district, for spreading bots and counting contests. */
-  private readonly claims = new Map<string, Set<number>>();
+  /** Squads that have landed in each district, for counting contests. */
   private readonly landed = new Map<string, Set<number>>();
   /** Actors still on their opening drop. */
   private readonly opening = new Set<number>();
@@ -56,7 +55,6 @@ export class Drop {
   start(sim: Sim): void {
     this.split.clear();
     this.watch.clear();
-    this.claims.clear();
     this.landed.clear();
     this.opening.clear();
     const rail = newRail(sim.map, sim.rng.world, sim.actors.length);
@@ -232,7 +230,10 @@ export class Drop {
     }
   }
 
-  /** Spread bot squads over the districts they can glide to, contesting now and then. */
+  /**
+   * For a bot leader that let go with no mark: a district it can glide to, near before far, with a
+   * leaning of its own. It knows nothing of where other squads mean to go.
+   */
   private choose(sim: Sim, a: Actor): void {
     const areas = sim.map.areas;
     if (!areas.length) return;
@@ -241,14 +242,12 @@ export class Drop {
     let bestScore = -Infinity;
     for (const area of areas) {
       const d = hdistance(a.pos, area.center);
-      const taken = this.claims.get(area.name)?.size ?? 0;
-      const score = sim.rng.world.next() * 0.9 - taken - (d > reach ? 3 + d / reach : d / reach / 2);
+      const score = sim.rng.world.next() * 0.9 - (d > reach ? 3 + d / reach : d / reach / 2);
       if (score > bestScore) {
         best = area;
         bestScore = score;
       }
     }
-    this.claim(this.claims, best.name, a.squad);
     a.dive!.target = this.openSpot(sim, best);
     this.share(sim, a);
   }

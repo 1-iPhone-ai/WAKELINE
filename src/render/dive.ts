@@ -168,12 +168,12 @@ export class DiveEffects {
   }
 
   private updateTrails(ctx: FrameContext): void {
-    const { sim, simTime, camera, viewerSquad, alpha } = ctx;
+    const { sim, simTime, camera, homeSquad, alpha } = ctx;
     for (const a of sim.actors) {
       if (a.dive?.phase !== 'fall' || a.id === ctx.hiddenId) continue;
       let t = this.trails.get(a.id);
       if (!t) this.trails.set(a.id, (t = { points: [], color: new Color(), sampled: -1 }));
-      t.color.set(squadStyle(a.squad, viewerSquad).color);
+      t.color.set(squadStyle(a.squad, homeSquad).color);
     }
 
     let slot = 0;

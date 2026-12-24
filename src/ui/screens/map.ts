@@ -4,7 +4,6 @@
  * with the mouse, the arrows or the left stick.
  */
 import type { UiFrame, UiIntent } from '../../app/contracts';
-import { squadStyle } from '../../config/teams';
 import { clamp, hdistance } from '../../core/math';
 import type { Sim } from '../../sim/sim';
 import type { Actor, PingMarkKind } from '../../sim/types';
@@ -12,7 +11,7 @@ import { clock, h, setClass, setText } from '../dom';
 import { codeLabel, fillKeycap, isPad, keycap } from '../glyphs';
 import { fitMap, MapImageCache } from '../mapdraw';
 import type { MapFit, MapImage } from '../mapdraw';
-import { signalledCalls, squadLogs, squadsAlive, zoneLine, zoneStatus } from '../match-info';
+import { panelSquad, signalledCalls, squadLogs, squadsAlive, zoneLine, zoneStatus } from '../match-info';
 import { button } from '../widgets';
 import type { ScreenView, UiContext } from './types';
 
@@ -63,6 +62,23 @@ function label(g: CanvasRenderingContext2D, text: string, x: number, y: number, 
   g.strokeText(text, x, y);
   g.fillStyle = color;
   g.fillText(text, x, y);
+}
+
+/**
+ * Where a flight log's name goes: the first spot round its diamond that covers no icon or name,
+ * such as a station it lies beside, kept inside `minX..maxX`. The spot is then taken.
+ */
+function logSpot(g: CanvasRenderingContext2D, text: string, x: number, y: number, carried: boolean, size: number, scale: number, minX: number, maxX: number): [number, number] {
+  setFont(g, size);
+  const half = g.measureText(text).width / 2;
+  const side = half + 10 * scale;
+  const offsets = carried
+    ? [[0, -13 * scale], [side, 0], [-side, 0], [0, -26 * scale]]
+    : [[0, 15 * scale], [0, -14 * scale], [side, 0], [-side, 0], [0, 28 * scale], [0, -27 * scale]];
+  const spots = offsets.map(([dx, dy]): [number, number] => [clamp(x + dx!, minX + half, maxX - half), y + dy!]);
+  const spot = spots.find(([cx, cy]) => free(cx - half, cy - size / 2, cx + half, cy + size / 2)) ?? spots[0]!;
+  taken.push(spot[0] - half, spot[1] - size / 2, spot[0] + half, spot[1] + size / 2);
+  return spot;
 }
 
 /** An up-pointing arrow rotated to the actor's heading. */
@@ -239,8 +255,11 @@ export function drawFullMap(g: CanvasRenderingContext2D, image: MapImage, sim: S
 
   taken.length = 0;
   // Squad positions and marks come first: place names give way to them, never the other way.
-  for (const st of sim.map.stations) taken.push(px(st.pos.x) - 9 * scale, pz(st.pos.z) - 10 * scale, px(st.pos.x) + 9 * scale, pz(st.pos.z) + 9 * scale);
-  for (const l of logs) taken.push(px(l.pos.x) - 34 * scale, pz(l.pos.z) - 8 * scale, px(l.pos.x) + 34 * scale, pz(l.pos.z) + 22 * scale);
+  for (const st of sim.map.stations) {
+    // A station being used wears a ring round it.
+    const r = (calling.has(st.id) ? 17 : 9) * scale;
+    taken.push(px(st.pos.x) - r, pz(st.pos.z) - r - scale, px(st.pos.x) + r, pz(st.pos.z) + r);
+  }
   for (const a of sim.actors) {
     if (a.squad !== me.squad || a.life === 'out') continue;
     const x = px(a.pos.x);
@@ -251,6 +270,15 @@ export function drawFullMap(g: CanvasRenderingContext2D, image: MapImage, sim: S
   for (const p of sim.pings) {
     if (p.squad === me.squad) taken.push(px(p.pos.x) - 8 * scale, pz(p.pos.z) - 8 * scale, px(p.pos.x) + 8 * scale, pz(p.pos.z) + 8 * scale);
   }
+  // Flight logs: their diamonds sit where they are; their names move aside for all of the above.
+  // A carried log rides just above its carrier's arrow.
+  const logMarks = logs.map((l) => {
+    const x = px(l.pos.x);
+    const y = pz(l.pos.z) - (l.holder ? 13 * scale : 0);
+    taken.push(x - 7 * scale, y - 7 * scale, x + 7 * scale, y + 7 * scale);
+    const who = l.owner?.name ?? 'Log';
+    return { x, y, carried: !!l.holder, text: l.holder ? `${who} · carried` : `${who} · ${clock(l.left)}` };
+  }).map((m) => ({ ...m, at: logSpot(g, m.text, m.x, m.y, m.carried, 11 * scale, scale, ox, ox + image.width * k) }));
   for (const area of sim.map.areas) label(g, area.name.toUpperCase(), px(area.center.x), pz(area.center.z), 13 * scale, 'rgba(242,236,224,.86)');
   const size = 11 * scale;
   for (const mk of sim.map.markers) {
@@ -295,13 +323,9 @@ export function drawFullMap(g: CanvasRenderingContext2D, image: MapImage, sim: S
   }
 
   for (const st of sim.map.stations) drawStation(g, px(st.pos.x), pz(st.pos.z), 8 * scale, calling.has(st.id));
-  for (const l of logs) {
-    const x = px(l.pos.x);
-    // A carried log rides just above its carrier's arrow.
-    const y = pz(l.pos.z) - (l.holder ? 13 * scale : 0);
-    diamond(g, x, y, 7 * scale, LOG);
-    const who = l.owner?.name ?? 'Log';
-    label(g, l.holder ? `${who} · carried` : `${who} · ${clock(l.left)}`, x, l.holder ? y - 13 * scale : y + 15 * scale, 11 * scale, '#ffd0a0');
+  for (const m of logMarks) {
+    diamond(g, m.x, m.y, 7 * scale, LOG);
+    label(g, m.text, m.at[0], m.at[1], 11 * scale, '#ffd0a0');
   }
   const target = me.dive?.target;
   if (target) {
@@ -309,7 +333,7 @@ export function drawFullMap(g: CanvasRenderingContext2D, image: MapImage, sim: S
     label(g, 'LANDING', px(target.x), pz(target.z) + 17 * scale, 11 * scale, '#8ff6e2');
   }
 
-  const style = squadStyle(me.squad, me.squad);
+  const { style } = panelSquad(sim, me);
   for (const a of sim.actors) {
     if (a.squad !== me.squad || a.life === 'out') continue;
     const x = px(a.pos.x);

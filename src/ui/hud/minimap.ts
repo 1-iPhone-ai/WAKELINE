@@ -1,6 +1,7 @@
 /** Heading-up minimap: the pre-rendered map, squadmates, squad marks and the safe circle. */
 import { h } from '../dom';
 import { MapImageCache } from '../mapdraw';
+import { panelSquad } from '../match-info';
 import type { HudFrame } from './types';
 
 /** Meters shown edge to edge. */
@@ -151,7 +152,7 @@ export class Minimap {
         g.lineTo(4 / k, 3.5 / k);
         g.lineTo(-4 / k, 3.5 / k);
         g.closePath();
-        g.fillStyle = '#38e0c0';
+        g.fillStyle = panelSquad(f.sim, me).style.color;
         g.strokeStyle = 'rgba(0,0,0,.7)';
         g.lineWidth = 1.5 / k;
         g.stroke();

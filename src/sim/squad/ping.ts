@@ -3,9 +3,12 @@
  * last-known location once sight breaks. Allowed while downed, rate limited.
  */
 import { PING } from '../../config/tuning';
-import { addS, clone, DEG, distance, dot, forwardFromAngles, normalize, pitchFromDir, sub, vec, wrapAngle, yawFromDir } from '../../core/math';
+import { addS, clamp, clone, DEG, distance, dot, forwardFromAngles, normalize, pitchFromDir, sub, vec, wrapAngle, yawFromDir } from '../../core/math';
 import type { Vec3 } from '../../core/math';
 import { Flag } from '../../world/brush';
+import type { Brush } from '../../world/brush';
+import type { Hit } from '../../world/collision';
+import type { MapDef } from '../../world/map';
 import { eyePos } from '../actor';
 import { chestPos } from '../combat/hitbox';
 import { sightClear } from '../combat/vision';
@@ -15,6 +18,10 @@ import type { Actor, PingMark, PingMarkKind } from '../types';
 
 const ANGLE_ENEMY = Math.cos((5 * Math.PI) / 180);
 const ANGLE_ALLY = Math.cos((9 * Math.PI) / 180);
+/** Inside this the view is on a downed ally; further out it may be looking past them. */
+const ANGLE_ON_ALLY = Math.cos((3 * Math.PI) / 180);
+/** A deck tagged by its map takes a mark when the view passes up to this far above its floor. */
+const DECK_AIR = 1.4;
 
 /** A contact stays live only while a squadmate is looking: about the widest the camera can show. */
 const VIEW_YAW = 62 * DEG;
@@ -47,6 +54,56 @@ interface Context {
   target: number | null;
 }
 
+/** Raised floors the map says to mark: seen from below or level, they are only an edge. */
+const deckCache = new WeakMap<MapDef, readonly Brush[]>();
+function decksOf(map: MapDef): readonly Brush[] {
+  let decks = deckCache.get(map);
+  if (!decks) deckCache.set(map, (decks = map.brushes.filter((b) => b.tag === 'deck')));
+  return decks;
+}
+
+/** Where the ray from `o` along the unit vector `d` is inside a box, as distances, or null. */
+function raySpan(o: Vec3, d: Vec3, min: Vec3, max: Vec3): [number, number] | null {
+  let near = 0;
+  let far = Infinity;
+  for (const k of ['x', 'y', 'z'] as const) {
+    if (Math.abs(d[k]) < 1e-9) {
+      if (o[k] < min[k] || o[k] > max[k]) return null;
+      continue;
+    }
+    const t0 = (min[k] - o[k]) / d[k];
+    const t1 = (max[k] - o[k]) / d[k];
+    near = Math.max(near, Math.min(t0, t1));
+    far = Math.min(far, Math.max(t0, t1));
+    if (near > far) return null;
+  }
+  return [near, far];
+}
+
+/**
+ * The deck the view passes over (or strikes the edge of) before anything solid, and the spot on
+ * its floor under the middle of that pass. Null when there is none, or the view hits the deck's
+ * floor, or the viewer is standing on it.
+ */
+function deckSpot(sim: Sim, a: Actor, eye: Vec3, dir: Vec3, hit: Hit, reach: number): { pos: Vec3; dist: number } | null {
+  let best: { brush: Brush; near: number; far: number } | null = null;
+  for (const b of decksOf(sim.map)) {
+    const standingOn =
+      a.pos.x > b.min.x && a.pos.x < b.max.x && a.pos.z > b.min.z && a.pos.z < b.max.z && Math.abs(a.pos.y - b.max.y) < 0.6;
+    if (standingOn) continue;
+    const span = raySpan(eye, dir, b.min, vec(b.max.x, b.max.y + DECK_AIR, b.max.z));
+    if (span && span[0] > 0 && span[0] <= hit.fraction * reach + 0.05 && (!best || span[0] < best.near)) {
+      best = { brush: b, near: span[0], far: span[1] };
+    }
+  }
+  if (!best) return null;
+  const { brush, near, far } = best;
+  if (hit.brush === brush && hit.normal.y > 0.7) return null;
+  const at = addS(eye, dir, (near + Math.min(far, Math.max(near, hit.fraction * reach))) / 2);
+  const inset = (v: number, lo: number, hi: number) => clamp(v, Math.min(lo + 0.4, (lo + hi) / 2), Math.max(hi - 0.4, (lo + hi) / 2));
+  return { pos: vec(inset(at.x, brush.min.x, brush.max.x), brush.max.y, inset(at.z, brush.min.z, brush.max.z)), dist: near };
+}
+
 function contextual(sim: Sim, a: Actor): Context {
   const eye = eyePos(a);
   const dir = forwardFromAngles(a.yaw + a.recoilYaw, a.pitch + a.recoilPitch);
@@ -57,20 +114,30 @@ function contextual(sim: Sim, a: Actor): Context {
       return { kind: 'enemy', pos: clone(o.pos), target: o.id };
     }
   }
+  // The mark goes on what can be seen: the ray passes glass and railings.
+  const reach = 160;
+  const hit = sim.world.ray(eye, addS(eye, dir, reach), Flag.Sight);
+  const deck = deckSpot(sim, a, eye, dir, hit, reach);
+  const lookingAt = deck ? deck.dist : hit.fraction * reach;
   for (const o of sim.actors) {
     if (o.squad !== a.squad || o.id === a.id || o.life !== 'downed') continue;
-    if (aimed(eye, dir, chestPos(o), ANGLE_ALLY)) return { kind: 'revive', pos: clone(o.pos), target: o.id };
+    const c = chestPos(o);
+    if (!aimed(eye, dir, c, ANGLE_ALLY) || !sightClear(sim, eye, c)) continue;
+    const d = distance(eye, c);
+    // Close to the crosshair, or nothing much farther is under it.
+    if (!aimed(eye, dir, c, ANGLE_ON_ALLY) && lookingAt > d + Math.max(4, d * 0.25)) continue;
+    return { kind: 'revive', pos: clone(o.pos), target: o.id };
   }
   for (const it of sim.items) {
     if (distance(eye, it.pos) < 30 && aimed(eye, dir, it.pos, ANGLE_ENEMY) && sightClear(sim, eye, addS(it.pos, vec(0, 1, 0), 0.3))) {
       return { kind: 'item', pos: clone(it.pos), target: it.id };
     }
   }
-  const hit = sim.world.ray(eye, addS(eye, dir, 160), Flag.Shot);
   if (hit.brush?.tag === 'door') {
     const door = sim.map.doors.find((d) => d.brush === hit.brush!.id);
     if (door) return { kind: 'door', pos: clone(door.center), target: door.id };
   }
+  if (deck) return { kind: 'route', pos: deck.pos, target: null };
   const p = hit.fraction < 1 ? hit.point : addS(eye, dir, 60);
   const ground = sim.world.groundAt(p.x - dir.x * 0.2, p.y + 0.5, p.z - dir.z * 0.2, 40);
   return { kind: 'route', pos: vec(p.x, ground ? ground.y : p.y, p.z), target: null };

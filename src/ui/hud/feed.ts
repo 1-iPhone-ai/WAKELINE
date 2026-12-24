@@ -6,8 +6,8 @@ import type { GameEvent } from '../../sim/events';
 import type { Item, PingMarkKind } from '../../sim/types';
 import { h, pulse, setClass, svg } from '../dom';
 import { crossIcon, logIcon, pingIcon, stationIcon } from '../icons';
-import { SIGNAL_RANGE } from '../match-info';
-import { colorOf, whoName } from './types';
+import { panelSquad, SIGNAL_RANGE } from '../match-info';
+import { whoName } from './types';
 import type { HudFrame } from './types';
 
 const PING_TEXT: Record<PingMarkKind, string> = {
@@ -63,7 +63,7 @@ export class Feed {
     const mine = (id: number | null) => id !== null && f.sim.actor(id)?.squad === me.squad;
     /** The local player, even while the camera follows somebody else. */
     const local = (id: number) => !!f.sim.actor(id)?.human;
-    const color = colorOf(f, me.squad);
+    const color = panelSquad(f.sim, me).style.color;
     switch (e.t) {
       case 'ping': {
         if (e.squad !== me.squad || e.author === me.id) return null;

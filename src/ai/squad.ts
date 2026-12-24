@@ -73,9 +73,27 @@ function roleScore(role: Role, a: Actor, threat: Vec3): number {
   return hp;
 }
 
+/** Calls that send the squad somewhere (or to watch somewhere) rather than to the casualty. */
+const SENDS_AWAY: ReadonlySet<PingMarkKind> = new Set(['route', 'door', 'hold', 'defend']);
+/** A mark further than this from a casualty is no place to cover them from. */
+const COVER_REACH = 45;
+/**
+ * A human who took a pickup on has to be coming: falling `away` metres back from their best
+ * approach, or not having walked `headway` metres closer after `dawdle` seconds, hands it back.
+ * Within `there` metres it stays theirs until a bot would have no time left to step in.
+ */
+const HAND_BACK = { away: 4, headway: 4, dawdle: 9, there: 6 };
+
+/** Seconds a member needs to get to a downed ally and finish a revive. */
+const pickupTime = (a: Actor, t: Actor): number => (hdistance(a.pos, t.pos) + Math.abs(a.pos.y - t.pos.y) * 2) / 7 + SQUAD.reviveTime;
+
 export class Squad {
   readonly roles = new Map<number, Role>();
   rescue: Rescue | null = null;
+  /** A human who called the rescuer elsewhere has taken that pickup on themselves. */
+  handOff: { target: number; by: number; ping: number; since: number; from: Vec3; closest: number } | null = null;
+  /** A pickup the player did not come for, which a bot has yet to say it is taking back. */
+  reclaimed: number | null = null;
   order: Order | null = null;
   /** Acknowledgements bots still owe the player's latest call. */
   readonly acks: { bot: number; at: number; order: Order }[] = [];
@@ -202,7 +220,8 @@ export class Squad {
     const downed = sim.actors.filter((a) => a.squad === this.id && a.life === 'downed' && a.down);
     const able = members.map((m) => sim.actor(m.id)!).filter((a) => a.life === 'alive');
     if (!downed.length || !able.length) {
-      this.rescue = null;
+      this.rescue = this.handOff = null;
+      this.reclaimed = null;
       return;
     }
     const threat = this.threat(members);
@@ -221,7 +240,9 @@ export class Squad {
       }
     }
     downed.sort((a, b) => Number(b.human) - Number(a.human) || a.down!.bleed - b.down!.bleed);
+    const theirs = this.stillTheirs(sim, able);
     for (const t of downed) {
+      if (t.id === theirs?.target) continue;
       let best: Actor | null = null;
       let bestCost = Infinity;
       for (const a of able) {
@@ -239,7 +260,43 @@ export class Squad {
         return;
       }
     }
-    this.rescue = null;
+    this.rescue = theirs ? { target: theirs.target, rescuer: theirs.by, cover: coverFor(theirs.by) } : null;
+  }
+
+  /** The pickup a human took on, while they are up and a bot could still step in behind them. */
+  private stillTheirs(sim: Sim, able: readonly Actor[]): Squad['handOff'] {
+    const h = this.handOff;
+    if (!h) return null;
+    const t = sim.actor(h.target);
+    const by = sim.actor(h.by);
+    if (t?.down && t.life === 'downed' && by?.life === 'alive' && able.some((a) => t.down!.bleed > pickupTime(a, t) + 3)) {
+      const d = hdistance(by.pos, t.pos);
+      h.closest = Math.min(h.closest, d);
+      // What their own walking has gained: a casualty crawling over to them does not count.
+      const stuck = sim.time - h.since > HAND_BACK.dawdle && hdistance(h.from, t.pos) - d < HAND_BACK.headway;
+      if (t.revivedBy !== null || d < HAND_BACK.there || (d <= h.closest + HAND_BACK.away && !stuck)) return h;
+    }
+    if (t?.life === 'downed' && by?.life === 'alive') this.reclaimed = h.target;
+    this.handOff = null;
+    return null;
+  }
+
+  /**
+   * A human calling the squad somewhere else while a bot is on its way to a casualty takes the
+   * pickup on, if they can still make it: the bot is then free to cover.
+   */
+  private takeOver(sim: Sim, p: PingMark, author: Actor, members: readonly Member[]): void {
+    const r = this.rescue;
+    if (!r || author.life !== 'alive' || author.id === r.target) return;
+    const t = sim.actor(r.target);
+    if (!t?.down || t.life !== 'downed' || t.revivedBy !== null) return;
+    // A mark beside the casualty is a call to them, not away, and one far off is a call to move on.
+    // One in the salt will be refused.
+    const gap = hdistance(p.pos, t.pos);
+    if (gap < 5 || gap > COVER_REACH || T.outside(T.safeCircle(sim, 5), p.pos, 0) || t.down.bleed < pickupTime(author, t) + 2) return;
+    this.handOff = { target: t.id, by: author.id, ping: p.id, since: sim.time, from: clone(author.pos), closest: hdistance(author.pos, t.pos) };
+    this.reclaimed = null;
+    this.assignRescue(sim, members);
   }
 
   /** A ping from a squadmate: contact info is shared, and a human's call becomes an order. */
@@ -262,7 +319,14 @@ export class Squad {
       until: sim.time + (seconds ?? 8), rejected: new Set(),
     };
     if (seconds !== undefined) this.order = order;
-    this.acks.length = 0;
+    if (p.kind === 'revive') {
+      // Asking for help gives a pickup back.
+      this.handOff = null;
+      this.assignRescue(sim, members);
+    } else if (SENDS_AWAY.has(p.kind)) this.takeOver(sim, p, author, members);
+    // Replies owed to the standing call are kept: a mark that does not replace it must not leave bots
+    // following it unanswered. Anything else still pending is superseded.
+    for (let i = this.acks.length - 1; i >= 0; i--) if (this.acks[i]!.order !== this.order) this.acks.splice(i, 1);
     const repliers = members
       .filter((m) => m.id !== p.author && sim.actor(m.id)?.life !== 'out')
       .sort((a, b) => hdistance(sim.actor(a.id)!.pos, p.pos) - hdistance(sim.actor(b.id)!.pos, p.pos) || a.id - b.id);

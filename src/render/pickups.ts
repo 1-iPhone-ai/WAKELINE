@@ -341,7 +341,7 @@ export class Pickups {
     const { sim, time } = ctx;
     const blink = !ctx.settings.access.reducedFlash;
     for (const log of sim.logs) {
-      const color = squadStyle(log.squad, ctx.viewerSquad).color;
+      const color = squadStyle(log.squad, ctx.homeSquad).color;
       let geometry = this.logGeometries.get(color);
       if (!geometry) this.logGeometries.set(color, (geometry = logModel(color)));
       let mesh = this.logMeshes.get(log.id);

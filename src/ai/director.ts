@@ -185,7 +185,10 @@ export function createBotDirector(opts: { difficulty: Difficulty; seed: number }
       const me = current?.actor(actorId);
       if (!bot || !current || !me) return null;
       const { role, target, sees } = bot.describe(current, teams.get(me.squad)?.squad);
-      return { name: me.name, goal: bot.goal, role, reason: bot.why, path: bot.path(), target, sees };
+      return {
+        name: me.name, goal: bot.goal, previousGoal: bot.previousGoal, changedAt: bot.changedAt, role,
+        reason: bot.why, path: bot.path(), target, sees,
+      };
     },
   };
 }

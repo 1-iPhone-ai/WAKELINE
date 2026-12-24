@@ -1,6 +1,5 @@
 import type { ViewState } from '../../app/contracts';
 import type { Settings } from '../../config/settings';
-import { squadStyle } from '../../config/teams';
 import type { GameEvent } from '../../sim/events';
 import type { ModeHud } from '../../sim/mode';
 import type { Sim } from '../../sim/sim';
@@ -35,8 +34,6 @@ export const actorName = (sim: Sim, id: number | null | undefined): string =>
 
 /** "You" for the local player, otherwise the actor's name. */
 export const whoName = (f: HudFrame, id: number): string => (id === f.me.id && f.self ? 'You' : actorName(f.sim, id));
-
-export const colorOf = (f: HudFrame, squad: number): string => squadStyle(squad, f.me.squad).color;
 
 /** Yaw that faces from `from` toward (x, z); matches the view convention. */
 export const yawTo = (fromX: number, fromZ: number, x: number, z: number): number => Math.atan2(-(x - fromX), -(z - fromZ));

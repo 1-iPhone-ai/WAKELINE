@@ -13,6 +13,7 @@ import { bodyHeight } from '../../sim/actor';
 import type { Actor, PingMark, PingMarkKind } from '../../sim/types';
 import { clamp01, h, pulse, setClass, setShown, setStyle, setText } from '../dom';
 import { crossIcon, landingIcon, logIcon, pingIcon, stationIcon } from '../icons';
+import { panelSquad } from '../match-info';
 import type { Objective } from '../match-info';
 import { actorName, screenBearing } from './types';
 import type { HudFrame } from './types';
@@ -143,10 +144,13 @@ export class WorldMarks {
   private updateMates(f: HudFrame, renderer: GameRenderer): void {
     for (const m of this.mates.values()) m.seen = false;
     const alpha = f.view.alpha;
+    const { mine, style } = panelSquad(f.sim, f.me);
     for (const a of f.sim.actors) {
       if (a.squad !== f.me.squad || a.id === f.me.id || a.life === 'out') continue;
       const m = this.mateMark(a);
       m.seen = true;
+      setClass(m.el, 'wl-watched', !mine);
+      if (!mine) setStyle(m.el, '--squad', style.color);
       const x = a.prevPos.x + (a.pos.x - a.prevPos.x) * alpha;
       const y = a.prevPos.y + (a.pos.y - a.prevPos.y) * alpha;
       const z = a.prevPos.z + (a.pos.z - a.prevPos.z) * alpha;

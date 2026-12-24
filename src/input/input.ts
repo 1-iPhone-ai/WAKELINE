@@ -82,6 +82,8 @@ const PAD_MENU: Partial<Record<string, UiIntent>> = {
 const SPECTATE: Partial<Record<string, UiIntent>> = {
   Mouse0: 'spectateNext', Mouse2: 'spectatePrev', B4: 'spectatePrev', B5: 'spectateNext',
 };
+/** Developer view keys, `[` and `]` (the app ignores them unless the developer overlay is on). */
+const BOT_VIEW: Partial<Record<string, UiIntent>> = { BracketLeft: 'botPrev', BracketRight: 'botNext' };
 
 /** The kind of form control a key press was aimed at; native controls keep their own keys. */
 type Field = 'line' | 'text' | 'range' | 'select' | null;
@@ -411,6 +413,8 @@ class Input implements InputSystem {
     else if (code === 'Backspace') this.emit('resetRange');
     else if (code === 'Backquote' || code === 'F3') this.emit('devOverlay');
     else if (code === 'B9' && !actions.length) this.emit('pause');
+    const bot = BOT_VIEW[code];
+    if (bot) this.emit(bot);
     const spectate = SPECTATE[code];
     if (spectate && !wheelOpen) this.emit(spectate);
 
@@ -475,7 +479,7 @@ class Input implements InputSystem {
     else if (typing) intent = code === 'Escape' ? 'back' : undefined;
     else if (code === 'Backquote' || code === 'F3') intent = 'devOverlay';
     else if (code === 'Escape' || code === 'Backspace') intent = 'back';
-    else intent = screen ?? KEY_MENU[code];
+    else intent = screen ?? KEY_MENU[code] ?? BOT_VIEW[code];
     if (intent && !(GUARDED.has(intent) && this.time < this.guardUntil)) this.emit(intent);
   }
 

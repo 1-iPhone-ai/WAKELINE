@@ -2,16 +2,21 @@
  * The Trios salt front: four announced phases and a final squeeze. Every circle lies inside the
  * one before it and is centred on ground that can be walked to.
  */
-import { buildNav } from '../../ai/nav';
-import { TRIOS } from '../../config/tuning';
-import { clamp, hdistance, vec } from '../../core/math';
+import { MOVE, TRIOS } from '../../config/tuning';
+import { clamp, vec } from '../../core/math';
 import type { Vec3 } from '../../core/math';
+import { Flag } from '../../world/brush';
+import type { MapDef } from '../../world/map';
 import type { Sim } from '../sim';
 import type { Circle, Zone } from '../types';
 import { newZone } from '../zone';
 
 const PHASES = TRIOS.zone.phases;
 const ATTEMPTS = 32;
+/** Circles are centred on ground no higher than this, reached by at most this long a walk. */
+const LOW_GROUND = 3;
+const MAX_WALK = 40;
+const STRIDE = 0.25;
 
 export class Front {
   /** Phases announced so far. */
@@ -61,36 +66,58 @@ export class Front {
 
   /** A circle of radius `r` inside `prev`, centred somewhere that can be walked to. */
   private choose(sim: Sim, prev: Circle, r: number): Circle {
-    const nav = buildNav(sim.map);
     const rng = sim.rng.world;
+    const anchors = anchorsOf(sim.map);
     const { min, max } = sim.map.bounds;
     const mid = { x: (min.x + max.x) / 2, z: (min.z + max.z) / 2 };
     const half = Math.min(max.x - min.x, max.z - min.z) / 2;
     // Keep most of the circle over the map, and wholly inside the one before it.
     const spread = Math.max(0, half - r * 0.75);
     const room = Math.max(0, prev.r - r);
-    const start = nav.nearest(vec(prev.x, 0, prev.z));
-    let fallback: Circle | null = null;
-    for (let i = 0; i < ATTEMPTS; i++) {
+    for (let i = 0; i < ATTEMPTS && anchors.length; i++) {
       const angle = rng.range(0, Math.PI * 2);
       const d = Math.sqrt(rng.next()) * Math.min(room, half);
       const x = clamp(prev.x + Math.cos(angle) * d, mid.x - spread, mid.x + spread);
       const zz = clamp(prev.z + Math.sin(angle) * d, mid.z - spread, mid.z + spread);
-      const spot = this.footing(sim, x, zz);
-      if (!spot || Math.hypot(spot.x - prev.x, spot.z - prev.z) > room) continue;
-      if (start && !nav.reachable(start, spot)) continue;
-      const circle = { x: spot.x, z: spot.z, r };
-      if (!start || nav.findPath(start, spot, undefined, { walkOnly: true })) return circle;
-      fallback ??= circle;
+      let near = anchors[0]!;
+      for (const a of anchors) if (Math.hypot(a.x - x, a.z - zz) < Math.hypot(near.x - x, near.z - zz)) near = a;
+      const spot = walkToward(sim, near, x, zz);
+      if (Math.hypot(spot.x - prev.x, spot.z - prev.z) > room) continue;
+      if (Math.abs(spot.x - mid.x) > spread + 0.01 || Math.abs(spot.z - mid.z) > spread + 0.01) continue;
+      return { x: spot.x, z: spot.z, r };
     }
-    return fallback ?? { x: prev.x, z: prev.z, r };
+    return { x: prev.x, z: prev.z, r };
   }
+}
 
-  /** Low ground at (x, z) that the navigation graph knows. */
-  private footing(sim: Sim, x: number, z: number): Vec3 | null {
-    const g = sim.world.groundAt(x, 3, z, 3 - sim.map.killY);
-    if (!g) return null;
-    const node = buildNav(sim.map).nearest(vec(x, g.y, z));
-    return node && hdistance(node, vec(x, 0, z)) < 6 ? node : null;
+const anchorCache = new WeakMap<MapDef, readonly Vec3[]>();
+
+/** Places on low ground the map keeps reachable on foot (its tests walk to every one). */
+function anchorsOf(map: MapDef): readonly Vec3[] {
+  let anchors = anchorCache.get(map);
+  if (!anchors) {
+    anchors = [...map.lootSpots, ...map.crateSpots, ...map.stations].map((s) => s.pos).filter((p) => p.y <= LOW_GROUND);
+    anchorCache.set(map, anchors);
   }
+  return anchors;
+}
+
+/**
+ * Walk a straight line from `from` toward (x, z) and return how far it gets: it stops at walls,
+ * drops, anything higher than a step and the edge of low ground, so the end is reachable on foot.
+ */
+function walkToward(sim: Sim, from: Vec3, x: number, z: number): Vec3 {
+  const dist = Math.hypot(x - from.x, z - from.z);
+  const half = (MOVE.standHeight - MOVE.stepHeight) / 2;
+  let at = from;
+  for (let s = STRIDE; s <= Math.min(dist, MAX_WALK); s += STRIDE) {
+    const px = from.x + ((x - from.x) / dist) * s;
+    const pz = from.z + ((z - from.z) / dist) * s;
+    const g = sim.world.groundAt(px, at.y + MOVE.stepHeight + 0.05, pz, 2 * MOVE.stepHeight + 0.1);
+    if (!g || g.normal.y < MOVE.walkableNormalY || g.y > LOW_GROUND) break;
+    // Anything taller than a step is in the way of the body.
+    if (sim.world.overlaps(vec(px, g.y + MOVE.stepHeight + half, pz), MOVE.radius, half, Flag.Solid)) break;
+    at = vec(px, g.y, pz);
+  }
+  return at;
 }

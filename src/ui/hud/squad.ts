@@ -1,11 +1,12 @@
 /** Squadmates: vitals, where they are, bleed timer, revive progress and what they said. */
 import { SPECIALISTS } from '../../config/specialists';
+import type { SquadStyle } from '../../config/teams';
 import { SQUAD, VITALS } from '../../config/tuning';
 import { hdistance } from '../../core/math';
 import type { Actor } from '../../sim/types';
 import { clamp01, clock, h, setClass, setShown, setStyle, setText } from '../dom';
-import { arrowIcon, specialistIcon } from '../icons';
-import { callBacks } from '../match-info';
+import { arrowIcon, patternBadge, specialistIcon } from '../icons';
+import { callBacks, panelSquad } from '../match-info';
 import { SegBar } from './status';
 import { actorName, screenBearing } from './types';
 import type { HudFrame } from './types';
@@ -60,8 +61,14 @@ export class SquadPanel {
   private rows: Row[] = [];
   private ids = '';
 
-  private build(mates: Actor[]): void {
+  private build(mates: Actor[], other: SquadStyle | null): void {
     this.el.textContent = '';
+    setClass(this.el, 'wl-watched', !!other);
+    if (other) {
+      // Another squad: say whose it is, in their colour and pattern, above their names.
+      this.el.style.setProperty('--squad', other.color);
+      this.el.append(h('div', 'wl-squad-head', patternBadge(other.pattern), h('span', '', `Watching ${other.name}`)));
+    }
     this.rows = mates.map((m) => {
       const spec = SPECIALISTS[m.specialist];
       const name = h('span', 'wl-mate-name', m.name);
@@ -93,7 +100,8 @@ export class SquadPanel {
   }
 
   update(f: HudFrame): void {
-    let ids = `${f.me.id}:`;
+    const { mine, style } = panelSquad(f.sim, f.me);
+    let ids = `${f.me.id}:${mine ? '' : style.name}:`;
     const mates: Actor[] = [];
     for (const a of f.sim.actors) {
       if (a.squad === f.me.squad && a.id !== f.me.id) {
@@ -103,7 +111,7 @@ export class SquadPanel {
     }
     if (ids !== this.ids) {
       this.ids = ids;
-      this.build(mates);
+      this.build(mates, mine ? null : style);
     }
     // Spool reads bleed time to the second; everyone else gets the draining bar.
     const exact = f.me.specialist === 'spool';

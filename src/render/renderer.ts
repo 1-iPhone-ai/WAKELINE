@@ -164,7 +164,7 @@ class WorldRenderer implements GameRenderer {
     this.front = new SaltFront(this.textures.get('smoke'));
     this.haze = new ScreenHaze(this.textures.get('smoke'));
     this.frame = {
-      sim: null as unknown as Sim, viewer: null, hiddenId: -1, viewerSquad: 0, spectating: false, camera: this.rig.camera,
+      sim: null as unknown as Sim, viewer: null, hiddenId: -1, viewerSquad: 0, homeSquad: 0, spectating: false, camera: this.rig.camera,
       alpha: 0, dt: 0, time: 0, simTime: 0, settings: this.settings, quality: this.quality,
     };
     this.motes = this.createMotes();
@@ -399,6 +399,7 @@ class WorldRenderer implements GameRenderer {
     ctx.viewer = viewer;
     ctx.hiddenId = viewer ? viewer.id : -1;
     ctx.viewerSquad = actor?.squad ?? 0;
+    ctx.homeSquad = sim.actors.find((a) => a.human)?.squad ?? ctx.viewerSquad;
     ctx.spectating = view.spectating;
     ctx.alpha = view.alpha;
     ctx.dt = dt;

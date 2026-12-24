@@ -159,6 +159,7 @@ export class Stations {
       const rings = Array.from({ length: RINGS }, () => new Mesh(this.ring, ringMaterial));
       const pulseMaterial = ringMaterial.clone();
       const pulse = new Mesh(this.ring, pulseMaterial);
+      pulse.name = 'ground-ring';
       const burst = new Sprite(new SpriteMaterial({ map: this.textures.get('soft'), color: '#ffe3a1', transparent: true, depthWrite: false, blending: AdditiveBlending, fog: false }));
       burst.position.y = 2.2;
       root.add(pad, idle, beam, core, arc, pulse, burst, ...rings);
@@ -235,8 +236,10 @@ export class Stations {
       // Slim up close, wide enough to stay a few pixels across from the far side of the map.
       const distance = Math.hypot(ctx.camera.position.x - s.pos.x, ctx.camera.position.z - s.pos.z);
       const width = Math.min(9, Math.max(2.5, distance * 0.06));
+      // The return flash swells the column and grows its burst; reduced motion holds both still.
+      const swell = calmMotion ? 1 : 1 + flash;
       for (const [mesh, k] of [[s.beam, 1], [s.core, 0.35]] as const) {
-        const w = width * k * (1 + flash) * show;
+        const w = width * k * swell * show;
         mesh.position.y = 1.4 + height / 2;
         mesh.scale.set(w, height, w);
       }
@@ -251,13 +254,14 @@ export class Stations {
         const k = (1.4 + u * 0.8) * (1 - u * 0.35);
         ring.scale.set(k, 1, k);
       }
-      // A widening ring on the ground, or a steady one with reduced motion.
+      // A widening ring on the ground, or a steady one with reduced motion (the flash only fades).
       const u = calmMotion ? 0.35 : (time * 0.8) % 1;
-      const radius = s.flash > 0 ? 1 + (1 - s.flash) * 9 : 1.2 + u * 5;
+      const spread = calmMotion ? 0.5 : 1 - s.flash;
+      const radius = s.flash > 0 ? 1 + spread * 9 : 1.2 + u * 5;
       s.pulse.position.y = 0.08;
       s.pulse.scale.set(radius, 1, radius);
       if (s.burst.visible) {
-        const grow = 2 + (1 - s.flash) * 9;
+        const grow = 2 + spread * 9;
         s.burst.scale.set(grow, grow, 1);
         s.burst.material.opacity = s.flash * s.flash;
       }

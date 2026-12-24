@@ -25,6 +25,8 @@ export const ABILITY = {
   /** Echo Yard (Gauge). */
   yardPlace: 14,
   yardSpread: 5,
+  /** Least distance between two sensors when the usual triangle does not fit. */
+  yardMinGap: 2,
   sensorHp: 40,
   sensorRadius: 10,
   footprintLife: 1.5,

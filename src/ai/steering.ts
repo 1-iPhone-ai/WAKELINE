@@ -5,6 +5,7 @@
  */
 import { ABILITY } from '../config/abilities';
 import { MOVE } from '../config/tuning';
+import { WEAPONS } from '../config/weapons';
 import type { Vec3 } from '../core/math';
 import { clone, closestSegmentT, flatForward, flatRight, hdir, hdistance, hlength, lerp, vec, yawFromDir } from '../core/math';
 import type { Rng } from '../core/rng';
@@ -19,6 +20,12 @@ import type { NavGraph, NavStats, PathFollower } from './nav';
 import type { KnownDevice } from './perception';
 import { pressFor } from './press';
 import { turned, walkable } from './tactics';
+
+/** Flat-out sprint speed with what is in hand. */
+function fullSprint(a: Actor): number {
+  const w = a.holstered ? null : a.weapons[a.active];
+  return (a.holstered ? MOVE.holsteredSprintSpeed : MOVE.sprintSpeed) * (w ? WEAPONS[w.id].moveMult : 1);
+}
 
 export interface Travel {
   moving: boolean;
@@ -218,6 +225,7 @@ export class Steering {
 
   /** Do not stand inside each other (or clog a doorway). */
   separate(sim: Sim, me: Actor, cmd: Command, viewYaw: number, others: readonly Actor[]): void {
+    if (this.firstOnCable(sim, me, others)) return;
     let px = 0;
     let pz = 0;
     for (const o of others) {
@@ -233,6 +241,23 @@ export class Steering {
     const cur = moveDir(cmd, viewYaw);
     const next = vec(cur.x + px * 0.8, 0, cur.z + pz * 0.8);
     if (this.footing(sim, me.pos, next)) writeMove(cmd, viewYaw, next);
+  }
+
+  /**
+   * Lining up to take a cable with nobody nearer to its end: stand the ground. Two who both gave
+   * way there would hold each other off the grab for good.
+   */
+  private firstOnCable(sim: Sim, me: Actor, others: readonly Actor[]): boolean {
+    const next = this.follower.path()[0];
+    const cable = next?.action === 'cable' && next.ref !== undefined ? sim.map.cables[next.ref] : undefined;
+    if (!cable) return false;
+    const end = hdistance(me.pos, cable.a) < hdistance(me.pos, cable.b) ? cable.a : cable.b;
+    const mine = hdistance(me.pos, end);
+    return mine < 1.5 && !others.some((o) => {
+      if (o.id === me.id || o.life !== 'alive' || Math.abs(o.pos.y - me.pos.y) > 1) return false;
+      const theirs = hdistance(o.pos, end);
+      return theirs < mine || (theirs === mine && o.id < me.id);
+    });
   }
 
   /** Jump a seen trip thread; creep past a seen sensor. */
@@ -257,30 +282,48 @@ export class Steering {
 
   /**
    * Bend travel onto a perceived wake or gust running the same way (the boost itself is the
-   * sim's), unless it carries the rider in among remembered hostiles.
+   * sim's), unless it carries the rider in among remembered hostiles. An enemy's gust is fair to
+   * chase them along. Returns the yaw it is now steering, so the body can face that way.
    */
-  ride(sim: Sim, me: Actor, cmd: Command, viewYaw: number, wakes: ReadonlySet<number>, hot: readonly Vec3[]): void {
+  ride(
+    sim: Sim, me: Actor, cmd: Command, viewYaw: number, known: { wakes: ReadonlySet<number>; lanes: ReadonlySet<number> },
+    hot: readonly Vec3[], chasing = false,
+  ): number | null {
     const d = moveDir(cmd, viewYaw);
     const len = hlength(d);
-    if (len < 0.6 || !me.move.sprinting) return;
+    if (len < 0.6 || !me.move.sprinting) return null;
     const dir = vec(d.x / len, 0, d.z / len);
+    // Judge against where we are bound, not this tick's legs: once a little off its line the route
+    // follower pulls hard back toward it, and that must not knock the rider out of the lane.
+    const bound = this.dest && hdistance(me.pos, this.dest) > 4 ? hdir(me.pos, this.dest) : dir;
+    const risky = (end: Vec3): boolean => hot.some((h) => hdistance(h, end) < 12);
     for (const w of sim.wakes) {
-      if (!wakes.has(w.id) || w.creator === me.id || w.until - sim.time < 0.8) continue;
+      if (!known.wakes.has(w.id) || w.creator === me.id || w.until - sim.time < 0.8 || risky(w.points[w.points.length - 1]!)) continue;
       for (let i = 0; i + 1 < w.points.length; i++) {
-        const a = w.points[i]!;
-        const b = w.points[i + 1]!;
-        const seg = hdir(a, b);
-        if (seg.x * dir.x + seg.z * dir.z < 0.8) continue;
-        const c = lerp(a, b, closestSegmentT(a, b, me.pos));
-        if (hdistance(c, me.pos) > 2.2 || Math.abs(c.y - me.pos.y) > 1) continue;
-        const to = hdir(me.pos, vec(c.x + seg.x * 2, c.y, c.z + seg.z * 2));
-        if (to.x * dir.x + to.z * dir.z < 0.6) continue;
-        const end = w.points[w.points.length - 1]!;
-        if (hot.some((h) => hdistance(h, end) < 12)) continue;
-        writeMove(cmd, viewYaw, vec(to.x * 0.7 + dir.x * 0.3, 0, to.z * 0.7 + dir.z * 0.3));
-        return;
+        const yaw = this.joinLane(me, cmd, viewYaw, bound, w.points[i]!, w.points[i + 1]!);
+        if (yaw !== null) return yaw;
       }
     }
+    for (const g of sim.devices) {
+      if (g.kind !== 'gust' || !g.end || !known.lanes.has(g.id) || g.until - sim.time < 0.8) continue;
+      if (risky(g.end) && !(chasing && g.squad !== me.squad)) continue;
+      const yaw = this.joinLane(me, cmd, viewYaw, bound, g.pos, g.end);
+      if (yaw !== null) return yaw;
+    }
+    return null;
+  }
+
+  /** Steer onto the stretch from `a` to `b` if it is close by and runs the way we are going. */
+  private joinLane(me: Actor, cmd: Command, viewYaw: number, bound: Vec3, a: Vec3, b: Vec3): number | null {
+    const seg = hdir(a, b);
+    if (seg.x * bound.x + seg.z * bound.z < 0.8) return null;
+    const c = lerp(a, b, closestSegmentT(a, b, me.pos));
+    if (hdistance(c, me.pos) > 2.2 || Math.abs(c.y - me.pos.y) > 1) return null;
+    const to = hdir(me.pos, vec(c.x + seg.x * 2, c.y, c.z + seg.z * 2));
+    if (to.x * bound.x + to.z * bound.z < 0.6) return null;
+    const go = vec(to.x * 0.7 + bound.x * 0.3, 0, to.z * 0.7 + bound.z * 0.3);
+    writeMove(cmd, viewYaw, go);
+    return yawFromDir(go);
   }
 
   /** Consider a sprint-slide-jump on a long straight run so teammates can ride the wake. */
@@ -289,7 +332,8 @@ export class Steering {
     if (this.launching || sim.time < this.nextLaunchCheck) return;
     this.nextLaunchCheck = sim.time + 0.5;
     if (!sim.options.wakes || sim.time < me.wakeReadyAt || !m.sprinting || !m.slideReady || !m.grounded || m.needsReground) return;
-    if (hlength(me.vel) < 7.2) return;
+    // At full stride for what is in hand: a Kiln sprints slower than the rest and still slides into a wake.
+    if (hlength(me.vel) < fullSprint(me) * MOVE.slideRegainFraction) return;
     const f = flatForward(yaw);
     // Slide a few metres, then about seven in the air.
     const end = vec(me.pos.x + f.x * 11, me.pos.y, me.pos.z + f.z * 11);

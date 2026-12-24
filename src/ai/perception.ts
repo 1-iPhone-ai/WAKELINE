@@ -6,7 +6,7 @@
 import { ACTOR_VISION } from '../config/tuning';
 import type { WeaponId } from '../config/weapons';
 import type { Vec3 } from '../core/math';
-import { clone, copy, DEG, hdistance, vec, wrapAngle } from '../core/math';
+import { clone, copy, DEG, hdistance, lerp, vec, wrapAngle } from '../core/math';
 import type { Rng } from '../core/rng';
 import { eyePos } from '../sim/actor';
 import { chestPos, headPos } from '../sim/combat/hitbox';
@@ -83,6 +83,14 @@ export function viewArc(eye: Vec3, yaw: number, pitch: number, p: Vec3): Arc | n
   return yawOff <= PERIPHERAL_YAW && d <= PERIPHERAL_RANGE ? 'peripheral' : null;
 }
 
+/**
+ * A downed head reaches past the body's own radius, so it can poke through thin cover. A hit there
+ * does not count (sim/combat/hitbox.ts), and it is nothing to see or aim at either.
+ */
+function headOut(sim: Sim, o: Actor, head: Vec3): boolean {
+  return o.life !== 'downed' || sim.world.lineClear(vec(o.pos.x, head.y, o.pos.z), head, Flag.Shot);
+}
+
 const blank = (id: number): Contact => ({
   id, pos: vec(), vel: vec(), downed: false, downedAt: 0, visible: false, seenAt: -100, updatedAt: -100, since: 0,
   readyAt: Infinity, known: false, source: 'told', error: 0, head: false, chest: false, firedAt: -100,
@@ -100,6 +108,8 @@ export class Perception {
   readonly devices = new Map<number, KnownDevice>();
   /** Wake ids this bot has seen or heard launch. */
   readonly wakes = new Set<number>();
+  /** Crosswind lanes it knows of: its own squad's, and enemy ones it has seen. */
+  readonly lanes = new Set<number>();
   /** Last time this bot took hostile damage and the rough direction it came from. */
   hurtAt = -100;
   hurtFrom: Vec3 | null = null;
@@ -132,6 +142,16 @@ export class Perception {
       if (!viewArc(eye, yaw, pitch, at) || !sightClear(sim, eye, at)) continue;
       this.devices.set(d.id, { id: d.id, kind: d.kind, squad: d.squad, pos: clone(d.pos), end: d.end ? clone(d.end) : null, dir: d.dir ? clone(d.dir) : null });
     }
+    for (const d of sim.devices) {
+      if (d.kind !== 'gust' || !d.end || this.lanes.has(d.id)) continue;
+      // A squad knows where its own lanes lie. Anyone else's has to be seen, anywhere along it.
+      const seen = d.squad === me.squad || [0, 0.5, 1].some((t) => {
+        const p = lerp(d.pos, d.end!, t);
+        const at = vec(p.x, p.y + 0.6, p.z);
+        return viewArc(eye, yaw, pitch, at) !== null && sightClear(sim, eye, at);
+      });
+      if (seen) this.lanes.add(d.id);
+    }
     for (const w of sim.wakes) {
       if (w.creator === me.id || this.wakes.has(w.id)) continue;
       const m = w.points[w.points.length >> 1]!;
@@ -158,7 +178,8 @@ export class Perception {
     let head = false;
     if (arc) {
       chest = sightClear(sim, eye, chestAt);
-      head = sightClear(sim, eye, headPos(o));
+      const at = headPos(o);
+      head = sightClear(sim, eye, at) && headOut(sim, o, at);
     }
     if (!chest && !head) {
       const c = this.contacts.get(o.id);
@@ -228,7 +249,10 @@ export class Perception {
     }
     if (actor === me.id) return;
     const o = sim.actor(actor);
-    if (!o || o.squad === me.squad || o.life === 'out') return;
+    if (!o || o.life === 'out') return;
+    // A squadmate's launch is heard too: the ribbon is what the squad moves on together.
+    if (e.t === 'wakeStart' && o.squad === me.squad && this.audible(sim, me, pos ?? o.pos, range) >= 0) this.wakes.add(e.wake);
+    if (o.squad === me.squad) return;
     const at = pos ?? o.pos;
     const d = this.audible(sim, me, at, range);
     if (d < 0) return;
@@ -312,5 +336,6 @@ export class Perception {
     }
     for (const id of this.devices.keys()) if (!sim.devices.some((d) => d.id === id)) this.devices.delete(id);
     for (const id of this.wakes) if (!sim.wakes.some((w) => w.id === id)) this.wakes.delete(id);
+    for (const id of this.lanes) if (!sim.devices.some((d) => d.id === id)) this.lanes.delete(id);
   }
 }

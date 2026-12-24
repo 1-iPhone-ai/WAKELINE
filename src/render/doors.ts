@@ -2,6 +2,7 @@
 import { Color, Group, Matrix4, MeshBasicMaterial, Quaternion, Vector3 } from 'three';
 import type { BatchedMesh, BufferGeometry } from 'three';
 import type { Sim } from '../sim/sim';
+import { Flag } from '../world/brush';
 import type { DoorDef, MapDef } from '../world/map';
 import { batchParts } from './batching';
 import type { BatchPart } from './batching';
@@ -73,23 +74,64 @@ function frameAndRemains(width: number, height: number): [BufferGeometry, Buffer
   return [f.build({ glow: true }), r.build({ glow: true })];
 }
 
+/**
+ * Where a door's two state lamps go, door-local [x, y, z]: above each face, just proud of a 0.4 m
+ * wall, or where a roof or deeper masonry would swallow one, beside the door on the wall there.
+ */
+export function lampSpots(map: MapDef, def: DoorDef): [number, number, number][] {
+  const { x: cx, y: cy, z: cz } = def.center;
+  const near = map.brushes.filter((b) => b.flags & Flag.Solid && !(b.flags & Flag.Door)
+    && b.min.x < cx + 2 && b.max.x > cx - 2 && b.min.z < cz + 2 && b.max.z > cz - 2 && b.min.y < cy + def.height + 0.5 && b.max.y > cy);
+  const solid = (x: number, y: number, z: number): boolean => {
+    const wx = cx + (def.axis === 'x' ? x : -z);
+    const wz = cz + (def.axis === 'x' ? z : x);
+    return near.some((b) => {
+      for (let i = 0; i < b.planes.length; i += 4) if (b.planes[i]! * wx + b.planes[i + 1]! * (cy + y) + b.planes[i + 2]! * wz - b.planes[i + 3]! > 1e-6) return false;
+      return true;
+    });
+  };
+  return [-1, 1].map((side): [number, number, number] => {
+    const above: [number, number, number] = [0, def.height + 0.06, side * 0.206];
+    if (![-0.16, 0, 0.16].some((x) => solid(x, above[1], side * 0.212))) return above;
+    // Clear of the frame post, on whatever wall stands beside the door.
+    for (const end of [1, -1]) {
+      const x = end * (def.width / 2 + 0.3);
+      const y = def.height - 0.2;
+      let face = 0;
+      while (face < 0.5 && solid(x, y, side * (face + 0.01))) face += 0.01;
+      if (face > 0 && face < 0.5) return [x, y, side * (face + 0.008)];
+    }
+    return above;
+  });
+}
+
 export function createDoors(map: MapDef, lib: MaterialLibrary): DoorView {
   const group = new Group();
   const geometries: BufferGeometry[] = [];
-  const bySize = new Map<string, { frame: BufferGeometry; remains: BufferGeometry; left: BufferGeometry; right: BufferGeometry; lamp: BufferGeometry }>();
+  const bySize = new Map<string, { frame: BufferGeometry; remains: BufferGeometry; left: BufferGeometry; right: BufferGeometry }>();
   const shapes = (def: DoorDef) => {
     const key = `${def.width}x${def.height}`;
     let s = bySize.get(key);
     if (!s) {
       const [frame, remains] = frameAndRemains(def.width, def.height);
-      const lamps = new GeoBuilder();
-      // State lamps over both faces, just proud of a 0.4 m wall so they are not buried in it.
-      for (const z of [-0.206, 0.206]) lamps.box(0, def.height + 0.06, z, 0.34, 0.045, 0.012, lin('#ffffff'));
-      s = { frame, remains, left: panel(def.width, def.height, -1), right: panel(def.width, def.height, 1), lamp: lamps.build() };
+      s = { frame, remains, left: panel(def.width, def.height, -1), right: panel(def.width, def.height, 1) };
       bySize.set(key, s);
-      geometries.push(s.frame, s.remains, s.left, s.right, s.lamp);
+      geometries.push(s.frame, s.remains, s.left, s.right);
     }
     return s;
+  };
+  const byLamps = new Map<string, BufferGeometry>();
+  const lampShape = (def: DoorDef) => {
+    const spots = lampSpots(map, def);
+    const key = spots.map((p) => p.map((v) => v.toFixed(3)).join()).join(';');
+    let g = byLamps.get(key);
+    if (!g) {
+      const builder = new GeoBuilder();
+      for (const [x, y, z] of spots) builder.box(x, y, z, 0.34, 0.045, 0.012, lin('#ffffff'));
+      byLamps.set(key, (g = builder.build()));
+      geometries.push(g);
+    }
+    return g;
   };
 
   const trim: BatchPart[] = [];
@@ -103,7 +145,7 @@ export function createDoors(map: MapDef, lib: MaterialLibrary): DoorView {
     const base = new Matrix4().compose(new Vector3(def.center.x, def.center.y, def.center.z), rotation, one);
     const at = trim.length;
     for (const geometry of [s.frame, s.left, s.right, s.remains]) trim.push({ geometry, matrix: base });
-    lamps.push({ geometry: s.lamp, matrix: base });
+    lamps.push({ geometry: lampShape(def), matrix: base });
     doors.push({ id: def.id, base, left: at + 1, right: at + 2, remains: at + 3, lamp: lamps.length - 1, half: def.width / 2, open: 0, state: -1 });
   }
 

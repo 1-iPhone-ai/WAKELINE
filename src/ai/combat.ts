@@ -73,9 +73,13 @@ export function bestSlot(a: Actor, d: number): number {
   return score(other) > score(a.active) + 1.9 ? other : a.active;
 }
 
+/** Part of the same place as a marked spot: what a call to cover or defend it is about. */
+export const atMark = (p: Vec3, mark: Vec3): boolean => hdistance(p, mark) < 14 && Math.abs(p.y - mark.y) < 2.5;
+
 /** Pick among enemies in view that have been reacted to. */
 export function chooseTarget(
   sim: Sim, me: Actor, contacts: ReadonlyMap<number, Contact>, current: number, dealt: ReadonlyMap<number, number>,
+  focus: Vec3 | null = null,
 ): Contact | null {
   let best: Contact | null = null;
   let bestScore = -Infinity;
@@ -89,6 +93,7 @@ export function chooseTarget(
     if (c.id === current) s += 2;
     if (sim.time - c.firedAt < 1) s += 1.5;
     s += Math.min(2, (dealt.get(c.id) ?? 0) / 60);
+    if (focus && atMark(c.pos, focus)) s += 4;
     // Someone looking this way is the bigger danger (a visible enemy's facing is plain to see).
     const o = sim.actor(c.id);
     if (o) {
