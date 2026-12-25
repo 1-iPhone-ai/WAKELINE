@@ -61,6 +61,18 @@ const HUNT = { phase: 3, squads: 3 };
  */
 const ROAM = { chance: 0.6, every: [60, 110] as const, choices: 3, quiet: 45 };
 
+/**
+ * Breakwater: at the middle with nothing seen or heard for `quiet` seconds (counted from `after` at
+ * the earliest, time to get there), a squad goes on toward where the other side came in: waiting on
+ * only leaves the round to the salt.
+ */
+const PRESS = { after: 8, quiet: 14 };
+/**
+ * Breakwater, the player's squad: a player who stays within `still` metres of a spot for `wait`
+ * seconds while all has been quiet for `quiet` is not waited for. The squad goes ahead until they
+ * take the lead again: past the front of it, or more than `left` metres off some other way.
+ */
+const AHEAD = { wait: 10, quiet: 8, still: 5, left: 15 };
 const ORDER_SECONDS: Partial<Record<PingMarkKind, number>> = {
   route: 12, door: 10, regroup: 12, hold: 18, defend: 18, push: 10, danger: 8, ammo: 10,
 };
@@ -121,6 +133,11 @@ export class Squad {
   errand: { pos: Vec3; until: number } | null = null;
   /** Trios: the salt-front phase in which the player has been told the squad can wait no longer. */
   saltWarned = -1;
+  /** Breakwater: gone on ahead of a player who is waiting, rather than following them. */
+  ahead = false;
+  /** Set on going ahead, until somebody has told the player. */
+  movingUp = false;
+  private waiting: { at: Vec3; since: number } | null = null;
 
   constructor(readonly id: number, readonly home: Vec3, private readonly rng: Rng) {}
 
@@ -406,17 +423,55 @@ export class Squad {
     return circle ? vec(circle.x, at.y, circle.z) : at;
   }
 
-  /** With nothing to react to: the closing zone, else the middle, the far side, then landmarks. */
-  objectiveFor(sim: Sim, at: Vec3): Vec3 {
-    if (sim.rules.id === 'trios') return this.triosObjective(sim, at);
-    const z = sim.zone;
-    if (z?.active && z.shrinkStart !== Infinity) return vec(z.next.x, at.y, z.next.z);
-    if (this.objective && hdistance(at, this.objective) > 4 && sim.time < this.objectiveUntil) return this.objective;
+  /**
+   * Breakwater: whether the squad follows its player or goes on without them. `player` is the one it
+   * would follow (null when down or out), `first` the bot that would lead instead.
+   */
+  followOrLead(sim: Sim, player: Actor | null, first: Actor): void {
+    const w = this.waiting;
+    const o = this.order;
+    if (!player) {
+      this.ahead = false;
+      this.waiting = null;
+    } else if (o && o.author === player.id && o.until > sim.time) {
+      // A call of theirs in hand is being directed, not left: the wait starts once it has run out.
+      this.ahead = false;
+      this.waiting = { at: clone(player.pos), since: sim.time };
+    } else if (!w || hdistance(player.pos, w.at) > AHEAD.still) {
+      // Coming along behind is not leading: only past the front of the squad, or away from it, is.
+      if (w && this.ahead) {
+        const goal = this.objectiveFor(sim, first.pos);
+        const gap = hdistance(player.pos, first.pos);
+        if (hdistance(player.pos, goal) + 3 < hdistance(first.pos, goal) || (gap > AHEAD.left && gap > hdistance(w.at, first.pos))) this.ahead = false;
+      }
+      this.waiting = { at: clone(player.pos), since: sim.time };
+    } else if (!this.ahead && sim.time - w.since >= AHEAD.wait && sim.time - this.signAt >= AHEAD.quiet) {
+      this.ahead = this.movingUp = true;
+    }
+  }
+
+  /** Where the other side came in, more or less: home mirrored through the middle of the map. */
+  private farSide(sim: Sim): { center: Vec3; far: Vec3 } {
     const b = sim.map.bounds;
     const center = vec((b.min.x + b.max.x) / 2, this.home.y, (b.min.z + b.max.z) / 2);
     const toFar = hdir(this.home, center);
     const reach = hdistance(this.home, center) * 1.8;
-    const far = vec(this.home.x + toFar.x * reach, this.home.y, this.home.z + toFar.z * reach);
+    return { center, far: vec(this.home.x + toFar.x * reach, this.home.y, this.home.z + toFar.z * reach) };
+  }
+
+  /** With nothing to react to: the closing zone, else the middle, the far side, then landmarks. */
+  objectiveFor(sim: Sim, at: Vec3): Vec3 {
+    if (sim.rules.id === 'trios') return this.triosObjective(sim, at);
+    const z = sim.zone;
+    if (z?.active && z.shrinkStart !== Infinity) {
+      const quiet = sim.time - Math.max(this.signAt, PRESS.after) >= PRESS.quiet;
+      if (!sim.rules.mirrored || !quiet) return vec(z.next.x, at.y, z.next.z);
+      // Never out ahead of the front to do it: the two would pull a bot to and fro at its edge.
+      const inside = T.safeCircle(sim, 9)!;
+      return T.into(inside, this.farSide(sim).far, Math.min(4, inside.r * 0.5));
+    }
+    if (this.objective && hdistance(at, this.objective) > 4 && sim.time < this.objectiveUntil) return this.objective;
+    const { center, far } = this.farSide(sim);
     const stops = [center, far, ...sim.map.areas.map((a) => a.center)];
     if (this.objective) this.objectiveStep = this.objectiveStep < 1 ? 1 : 2 + this.rng.int(Math.max(1, stops.length - 2));
     this.objective = stops[this.objectiveStep % stops.length]!;

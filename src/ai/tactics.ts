@@ -4,12 +4,12 @@
  */
 import { MOVE } from '../config/tuning';
 import type { Vec3 } from '../core/math';
-import { closestSegmentT, distance, hdir, hdistance, lerp, vec } from '../core/math';
+import { clamp, closestSegmentT, distance, hdir, hdistance, lerp, lerpN, vec } from '../core/math';
 import type { Rng } from '../core/rng';
 import { cloudBlocks, sightClear } from '../sim/combat/vision';
 import { clearAt } from '../sim/movement';
 import type { Sim } from '../sim/sim';
-import type { Circle } from '../sim/types';
+import type { Circle, Zone } from '../sim/types';
 import { Flag } from '../world/brush';
 
 export const STAND_EYE = 1.55;
@@ -89,7 +89,17 @@ export function walkable(sim: Sim, a: Vec3, b: Vec3): boolean {
 export function safeCircle(sim: Sim, lookahead: number): Circle | null {
   const z = sim.zone;
   if (!z || !z.active) return null;
+  // Breakwater is fought over while the front comes in: the ground to hold is what the front will
+  // not have reached yet, not the little circle it ends on.
+  if (sim.rules.mirrored) return circleAt(z, sim.time + lookahead);
   return z.shrinkStart !== Infinity && sim.time > z.shrinkStart - lookahead && z.next.r > 1 ? z.next : z.current;
+}
+
+/** The circle the front will have reached at `time`, never less than a few metres across. */
+function circleAt(z: Zone, time: number): Circle {
+  if (time <= z.shrinkStart) return z.from;
+  const u = z.shrinkEnd > z.shrinkStart ? clamp((time - z.shrinkStart) / (z.shrinkEnd - z.shrinkStart), 0, 1) : 1;
+  return { x: lerpN(z.from.x, z.next.x, u), z: lerpN(z.from.z, z.next.z, u), r: Math.max(4, lerpN(z.from.r, z.next.r, u)) };
 }
 
 export const outside = (c: Circle | null, p: Vec3, margin: number): boolean =>

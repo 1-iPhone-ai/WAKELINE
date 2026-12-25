@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DT } from '../src/config/game';
-import { SPECIALIST_IDS } from '../src/config/specialists';
+import { SPECIALIST_IDS, SPECIALISTS } from '../src/config/specialists';
 import { MOVE, SALT_FRONT } from '../src/config/tuning';
 import { hdistance, sub, vec, yawFromDir } from '../src/core/math';
 import type { Vec3 } from '../src/core/math';
@@ -452,6 +452,19 @@ test('the third squad arrives once, mid-round, from its own gate', () => {
   const without = match();
   while (without.time < SKIRMISH.thirdTo + 2) without.step(new Map());
   assert.equal(without.actors.length, 6);
+});
+
+test('every squad enters with the same ultimate charge: three quarters in a round, their own figure in the drill', () => {
+  for (const drill of [false, true]) {
+    const sim = match({ drill, human: true, thirdParty: true, squads: 3 });
+    const charge = (a: Actor, entered: number): number => 1 - (a.ability.ultimateReadyAt - entered) / SPECIALISTS[a.specialist].ultimate.cooldown;
+    const want = (a: Actor): number => (drill ? SPECIALISTS[a.specialist].ultimateStartCharge : SKIRMISH.ultimateStartCharge);
+    for (const a of sim.actors) assert.ok(Math.abs(charge(a, 0) - want(a)) < 1e-9, `${a.name}: ${charge(a, 0)}`);
+    while (sim.actors.length === 6 && sim.time < SKIRMISH.thirdTo + 2) sim.step(new Map());
+    const third = sim.actors.slice(6);
+    assert.equal(third.length, 3, drill ? 'drill' : 'round');
+    for (const a of third) assert.ok(Math.abs(charge(a, sim.time) - want(a)) < 1e-6, `${a.name}: ${charge(a, sim.time)}`);
+  }
 });
 
 test('the same seed plays the same round', () => {

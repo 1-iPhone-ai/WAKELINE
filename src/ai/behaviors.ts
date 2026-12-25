@@ -60,6 +60,10 @@ export interface Plan {
   cast: CastRequest | null;
   /** Trios: something to take or work once in reach. */
   use: Use | null;
+  /** Fight from half cover: up to shoot, down again. */
+  peek: boolean;
+  /** Running for cover: only somebody close is worth stopping to shoot. */
+  toCover: boolean;
 }
 
 export interface Memory {
@@ -76,6 +80,8 @@ export interface Memory {
   clearSince: number;
   /** Last time a revive was abandoned to fight. */
   brokeOffAt: number;
+  /** Breakwater: last time an enemy close by kept this bot from patching up. */
+  closeAt: number;
   /** Trios: the salt-front phase this bot has set off inward for. It does not go back out in it. */
   rotating: number;
   /** The phase in which it found it could not leave going any later, and the one it got inside for. */
@@ -132,12 +138,19 @@ export interface Behavior {
 
 export const plan = (goal: string, why: string, p: Partial<Plan> = {}): Plan => ({
   goal, why, dest: null, stop: 0.6, sprint: false, crouch: false, look: null, fire: true, strafe: false,
-  heal: false, revive: null, guard: false, holster: false, launch: false, chase: null, cast: null, use: null, focus: null, ...p,
+  heal: false, revive: null, guard: false, holster: false, launch: false, chase: null, cast: null, use: null, focus: null, peek: false, toCover: false, ...p,
 });
 
 const hp = (a: Actor): number => a.health + a.shield;
+/**
+ * Breakwater, the front all but closed: there is no ground left to trade from, and waiting for the
+ * other side to show only leaves it to the salt.
+ */
+const lastStand = (c: Ctx): boolean => !!c.sim.rules.mirrored && !!c.zone && c.zone.r < 10;
 /** Trios is played over a big map with loot: a few judgements differ from the arena modes. */
 const trios = (c: Ctx): boolean => c.sim.rules.id === 'trios';
+/** The mirrored squad fight on Breakwater, where cover, shields and patience decide it. */
+const mirrored = (c: Ctx): boolean => !!c.sim.rules.mirrored;
 const head = (p: Vec3): Vec3 => T.up(p, 1.4);
 const opts = (c: Ctx): T.SpotOptions => ({
   others: c.crowd, zone: c.zone, rng: c.rng, lanes: enemyLanes(c).map((g) => [g.pos, g.end!] as const),
@@ -246,12 +259,14 @@ function holdingWithPlayer(c: Ctx): boolean {
 }
 
 /**
- * No time left for an errand that leads out again: going in could not be left any later, and `p`
- * lies outside the ground to be on.
+ * Trios: no time left for an errand that leads out again: going in could not be left any later, and
+ * `p` lies outside the ground to be on. Elsewhere no bot ever sets off like that (`urgent` stays at
+ * its starting value, which would read as the first phase), so never.
  */
 export function outOfTime(c: Pick<Ctx, 'sim' | 'memory'>, p: Vec3): boolean {
   const z = c.sim.zone;
-  return !!z?.active && z.shrinkStart !== Infinity && c.memory.urgent === z.phase && T.outside(coming(z), p, 0);
+  return c.sim.rules.id === 'trios' && !!z?.active && z.shrinkStart !== Infinity && c.memory.urgent === z.phase
+    && T.outside(coming(z), p, 0);
 }
 
 const zone: Behavior = {
@@ -260,6 +275,8 @@ const zone: Behavior = {
     const z = c.sim.zone;
     if (!z?.active || c.me.life !== 'alive') return 0;
     if (T.outside(z.current, c.me.pos, 0.5)) return 900;
+    // Breakwater: move only as the front comes on, a few seconds ahead of it and a step to spare.
+    if (mirrored(c)) return T.outside(c.zone, c.me.pos, c.goal === 'zone' ? 3 : 1) ? 650 : 0;
     // The last circle closes to a point, so nothing is ever inside the next one. What counts then is
     // being near the middle, and from there the other behaviours fight. Otherwise, once properly
     // inside, only stepping out again counts: a path brushing the edge is no reason to turn round.
@@ -294,6 +311,15 @@ const zone: Behavior = {
   },
   plan(c) {
     const z = c.sim.zone!;
+    if (mirrored(c)) {
+      const inner = T.safeCircle(c.sim, 9)!;
+      // In the last few metres, someone known to be there and out of sight is walked down.
+      const foe = lastStand(c) ? c.threats.find((t) => !t.visible && c.sim.time - t.updatedAt < 6) : undefined;
+      const q = foe ? T.into(inner, foe.pos, 0.5) : T.into(inner, c.me.pos, Math.min(4, inner.r * 0.5));
+      const dest = T.footingIn(c.sim, inner, q, [foe?.pos.y ?? c.me.pos.y, c.me.pos.y, c.squad.home.y]) ?? q;
+      const why = T.outside(z.current, c.me.pos, 0.5) ? 'outside the salt front: moving in' : 'keeping ahead of the front';
+      return plan('zone', why, { dest, stop: 1, sprint: true, look: c.threats[0] ? head(c.threats[0].pos) : null, launch: true });
+    }
     const last = lastCircle(z);
     const circle = last ? z.current : z.next;
     // In the last circle make for the point itself, a squad spread round it for as long as there is room.
@@ -797,16 +823,72 @@ function outnumbered(c: Ctx): boolean {
   return foes >= friends + 2;
 }
 
+/**
+ * Breakwater: what counts as a broken fighter, and how much shield is enough to go back with. An
+ * enemy within `near` metres is fought instead; a bot already patching up lets them get to `onTop`,
+ * and one that has just fought them does not turn away again for `settle` seconds, or one of them
+ * stepping to and fro at that distance would have it doing the same.
+ */
+const RECHARGE = { shield: 25, health: 55, until: 60, near: 9, onTop: 6, settle: 1 };
+
+const patchable = (a: Actor): boolean =>
+  (a.shield < a.maxShield - 5 && a.items.cell + a.items.pack > 0) || (a.health < 70 && a.items.dressing > 0);
+
+/** Breakwater: too hurt to go anywhere before patching up, so an answer to a call says so. */
+export const hurtFirst = (sim: Sim, me: Actor): boolean => !!sim.rules.mirrored && me.health < RECHARGE.health && patchable(me);
+
+/**
+ * Carrying out a call from the player, and fit enough to: going where it sends comes before patching
+ * up, or "Pushing up" would mean ducking out to recharge first. A danger mark sends nobody anywhere.
+ */
+function onOrder(c: Ctx): boolean {
+  const o = c.squad.order;
+  return !!o && o.kind !== 'danger' && o.author !== c.me.id && o.until > c.sim.time && !o.rejected.has(c.me.id)
+    && c.me.health >= RECHARGE.health;
+}
+
+/** Breakwater: a broken shield is a reason to get out of sight and put it back before going on. */
+const recharge: Behavior = {
+  goal: 'recharge',
+  score(c) {
+    const { me } = c;
+    if (!mirrored(c) || me.life !== 'alive' || me.interaction || !patchable(me) || onOrder(c)) return 0;
+    const low = me.shield <= RECHARGE.shield || me.health < RECHARGE.health;
+    const patching = c.goal === 'recharge';
+    if (!low && !(patching && (me.heal !== null || me.shield < RECHARGE.until))) return 0;
+    // Somebody right on top is fought, not ignored.
+    const reach = patching ? RECHARGE.onTop : RECHARGE.near;
+    if (c.threats.some((t) => (t.visible || c.sim.time - t.seenAt < 1) && hdistance(t.pos, me.pos) < reach)) {
+      c.memory.closeAt = c.sim.time;
+      return 0;
+    }
+    return !patching && c.sim.time - c.memory.closeAt < RECHARGE.settle ? 0 : 620;
+  },
+  plan(c) {
+    const { me, sim } = c;
+    const th = c.threats[0];
+    const hidden = !th || !T.exposed(sim, c.eyes, T.up(me.pos, me.move.crouched ? 0.8 : 1.4));
+    const dest = hidden || !th ? null : spot(c, 'recharge', th.pos, 2.5, () =>
+      T.findCover(sim, me.pos, c.eyes, opts(c)) ?? T.findCover(sim, me.pos, c.eyes.slice(0, 1), opts(c)));
+    // Down behind it on arrival (half cover hides nobody who stays standing), then start patching.
+    return plan('recharge', hidden ? 'recharging behind cover' : 'shield down: getting out of sight', {
+      dest, stop: 0.4, crouch: true, sprint: !hidden, toCover: true, heal: hidden || !dest, look: th ? head(th.pos) : null,
+    });
+  },
+};
+
 const survive: Behavior = {
   goal: 'survive',
   score(c) {
     if (c.me.life !== 'alive' || !underThreat(c)) return 0;
     const h = hp(c.me);
-    // Trios: with nothing to patch up with and nobody actually on us, hiding achieves nothing. Someone
-    // seen a moment ago is still on us: ducking out of their sight must not call the hiding off.
-    if (trios(c) && !bestConsumable(c.me) && c.sim.time - c.me.lastHurtAt > 6
+    // Trios and Breakwater: with nothing to patch up with and nobody actually on us, hiding achieves
+    // nothing. Someone seen a moment ago is still on us: ducking out of their sight must not call it off.
+    if ((trios(c) || mirrored(c)) && !bestConsumable(c.me) && c.sim.time - c.me.lastHurtAt > 6
       && !c.threats.some((t) => t.visible || c.sim.time - t.seenAt < 3)) return 0;
     if (h < 45) return 640;
+    // Breakwater: whoever just said they would go, goes (they were fit enough to say so).
+    if (mirrored(c) && h >= 70 && onOrder(c)) return 0;
     if (trios(c) && h < 130 && outnumbered(c)) return 540;
     if (h < 85 && bestConsumable(c.me)) return 560;
     return c.me.weapons.every((w) => !w || w.ammo === 0) ? 520 : 0;
@@ -837,6 +919,12 @@ const survive: Behavior = {
     });
   },
 };
+
+/** Breakwater: where the call sent it and with nobody in view, so patch up there. */
+function patchThere(c: Ctx, p: Plan): Plan {
+  const there = !p.dest || hdistance(c.me.pos, p.dest) <= p.stop + 0.5;
+  return mirrored(c) && there && patchable(c.me) && !c.threats.some((t) => t.visible) ? { ...p, heal: true } : p;
+}
 
 const order: Behavior = {
   goal: 'order',
@@ -884,14 +972,14 @@ const order: Behavior = {
         const p = th
           ? spot(c, 'order', th.pos, 4, () => T.firingSpot(sim, o.pos, me.pos, th.pos, gunRange(me), opts(c)))
           : spot(c, 'order', o.pos, 8, () => T.standPoint(sim, o.pos.x + c.rng.range(-3, 3), o.pos.y, o.pos.z + c.rng.range(-3, 3)));
-        return plan('order', why, { dest: p ?? o.pos, stop: 1.2, sprint: hdistance(me.pos, o.pos) > 10, crouch: !th, look: watch, strafe: !!th, focus: o.pos });
+        return patchThere(c, plan('order', why, { dest: p ?? o.pos, stop: 1.2, sprint: hdistance(me.pos, o.pos) > 10, crouch: !th, look: watch, strafe: !!th, focus: o.pos }));
       }
       case 'ammo':
       case 'regroup': {
         const author = sim.actor(o.author);
         const at = author && author.life !== 'out' ? author.pos : o.pos;
         const what = o.kind === 'ammo' ? 'your call: bringing you supplies' : 'your call: regrouping on you';
-        return plan('order', what, { dest: clone(at), stop: o.kind === 'ammo' ? 1.8 : 3, sprint: true, look: watch });
+        return patchThere(c, plan('order', what, { dest: clone(at), stop: o.kind === 'ammo' ? 1.8 : 3, sprint: true, look: watch }));
       }
       case 'danger': {
         // Keep a respectful distance and watch the spot.
@@ -903,7 +991,7 @@ const order: Behavior = {
         return plan('order', 'your call: watching the danger mark', { dest, stop: 1, look: head(o.pos), focus: o.pos });
       }
       default:
-        return plan('order', why, { dest: o.pos, stop: 1.5, sprint: hdistance(me.pos, o.pos) > 8, look: watch, launch: true });
+        return patchThere(c, plan('order', why, { dest: o.pos, stop: 1.5, sprint: hdistance(me.pos, o.pos) > 8, look: watch, launch: true }));
     }
   },
 };
@@ -972,15 +1060,58 @@ function opponent(c: Ctx): Contact | undefined {
   });
 }
 
+/**
+ * Breakwater: something worth pressing on. This bot has just broken the shield of the one it is
+ * after, or more of its squad is standing than of theirs, going by the eliminations announced to
+ * everyone and the downs it knows of. With nothing of the sort a squad holds its ground.
+ */
+function advantage(c: Ctx, t: Contact): boolean {
+  if (c.sim.time - t.crackedAt < 5) return true;
+  const squad = c.sim.actor(t.id)?.squad;
+  const ours = 1 + c.allies.filter((a) => a.life === 'alive').length;
+  let theirs = c.sim.actors.filter((a) => a.squad === squad && a.life !== 'out').length;
+  for (const k of c.senses.contacts.values()) {
+    const a = k.downed && c.sim.time - k.updatedAt < 10 ? c.sim.actor(k.id) : undefined;
+    // Gone since it was last heard of: already left out of the count above.
+    if (a && a.squad === squad && a.life !== 'out') theirs--;
+  }
+  return ours > theirs;
+}
+
+/** The same spot, or the nearest footing well inside what the salt front is about to leave. */
+function clearOfFront(c: Ctx, p: Vec3): Vec3 {
+  if (!c.zone || !T.outside(c.zone, p, 4)) return p;
+  const q = T.into(c.zone, p, 4);
+  return T.footingIn(c.sim, c.zone, q, [p.y, c.me.pos.y, c.squad.home.y]) ?? q;
+}
+
+/** How far from a committed player a squadmate may fight before it comes to them. */
+const SUPPORT_WITHIN = 12;
+
+/**
+ * Breakwater: the player, when they are in the thick of it (shooting, being hit, or with one of the
+ * other side known to be close by them). Their squadmates then fight beside them, not from afar.
+ */
+function committed(c: Ctx): Actor | null {
+  if (!mirrored(c)) return null;
+  const p = c.allies.find((a) => a.human && a.life === 'alive');
+  if (!p) return null;
+  const busy = c.sim.time - Math.max(p.lastShotAt, p.lastHurtAt) < 3;
+  return busy || c.threats.some((t) => c.sim.time - t.updatedAt < 3 && hdistance(t.pos, p.pos) < 22) ? p : null;
+}
+
 const engage: Behavior = {
   goal: 'engage',
   score(c) {
     const t = c.me.life === 'alive' ? opponent(c) : undefined;
     if (!t) return 0;
-    // Someone right on top is answered at once, and in Trios not forgotten the instant they duck.
-    const there = t.visible || (trios(c) && c.goal === 'engage' && c.sim.time - t.seenAt < 1);
+    // Someone right on top is answered at once, and in Trios and Breakwater not forgotten the instant
+    // they duck. Behind half cover a moment's loss of sight is the bot's own doing: nothing idle may
+    // take over from the fight for it, or the two would swap with every duck.
+    const lately = (s: number): boolean => c.goal === 'engage' && c.sim.time - t.seenAt < s;
+    const there = t.visible || ((trios(c) || mirrored(c)) && lately(1));
     if (there && hdistance(c.me.pos, t.pos) < atOnceWithin(c.sim, c.chasing, t.id)) return 760;
-    return t.visible ? 480 : 400;
+    return t.visible || (mirrored(c) && lately(1.5)) ? 480 : 400;
   },
   plan(c) {
     const { me, sim, memory } = c;
@@ -992,10 +1123,29 @@ const engage: Behavior = {
     const range = hdistance(me.pos, t.pos);
     const wary = careful(c) && !edge(c, t.pos);
     const resetting = careful(c) && sim.time < c.squad.resetUntil && !provoked(sim, me, c.allies);
-    const held = wary && range > HOLD_RANGE;
+    // Breakwater: without an edge nobody walks in on them. Trade from cover, at a distance.
+    const edgeless = mirrored(c) && !advantage(c, t);
+    const held = (wary && range > HOLD_RANGE) || (edgeless && range > 12);
+    const lead = committed(c);
     const find = (): Vec3 | null => {
-      // Trade from here, from the best nearby cover with a line to them.
-      if (held) return T.firingSpot(sim, me.pos, me.pos, t.pos, Math.max(prefer, Math.min(range, 26)), opts(c));
+      // With the player committed, no further out than they are (the gun's reach allowing). Strayed
+      // from them, to a few metres off one side and a little behind; close enough already, from
+      // hereabouts (not tracking every step).
+      if (lead) {
+        const out = Math.max(prefer, Math.min(hdistance(lead.pos, t.pos) + 3, c.profile.tradeRange));
+        if (hdistance(me.pos, lead.pos) <= SUPPORT_WITHIN) return T.firingSpot(sim, me.pos, me.pos, t.pos, out, opts(c));
+        const back = hdir(t.pos, lead.pos);
+        const off = me.id % 2 ? 4 : -4;
+        const beside = vec(lead.pos.x - back.z * off + back.x * 2, lead.pos.y, lead.pos.z + back.x * off + back.z * 2);
+        return T.firingSpot(sim, beside, me.pos, t.pos, out, opts(c)) ?? T.standPoint(sim, beside.x, beside.y, beside.z) ?? clone(lead.pos);
+      }
+      // Trade from here, from the best nearby cover with a line to them. Breakwater: from much
+      // further out, work up to where shots count first.
+      if (held) {
+        const out = edgeless ? c.profile.tradeRange : 26;
+        const near = edgeless && range > out + 6 ? at(out) : me.pos;
+        return T.firingSpot(sim, near, me.pos, t.pos, Math.max(prefer, Math.min(range, out)), opts(c));
+      }
       if (role === 'mover') return T.firingSpot(sim, at(prefer), me.pos, t.pos, prefer, opts(c));
       if (role === 'cover') {
         const far = Math.max(18, Math.min(30, prefer + 8));
@@ -1005,20 +1155,24 @@ const engage: Behavior = {
       const p = T.flankPoint(sim, t.pos, centre, memory.side, Math.max(10, Math.min(18, prefer + 4)));
       return p ? T.firingSpot(sim, p, me.pos, t.pos, prefer, opts(c)) ?? p : T.firingSpot(sim, at(prefer), me.pos, t.pos, prefer, opts(c));
     };
-    // Stay in place while the current spot still works; otherwise look again every few seconds.
-    let p = spot(c, `engage-${role}`, t.pos, t.visible ? 4.5 : 3, find);
-    let why = held ? `${role}: trading from range`
+    // Stay in place while the current spot still works; otherwise look again every few seconds (the
+    // player moves, so sooner when keeping with them).
+    let p = lead ? spot(c, `engage-${role}-close`, t.pos, 1.5, find) : spot(c, `engage-${role}`, t.pos, t.visible ? 4.5 : 3, find);
+    let why = lead ? `${role}: covering you` : held ? `${role}: trading from range`
       : `${role}: ${role === 'flanker' ? 'working around their side' : role === 'cover' ? 'holding an angle' : 'pressing forward'}`;
     // Nobody holds an empty angle for long (hearing them does not count): movers go first.
-    const push = !t.visible && sim.time - t.seenAt > (role === 'mover' ? 3 : 7) && !(wary && range > PUSH_WITHIN) && !resetting;
+    const patience = lastStand(c) ? 1.5 : edgeless ? (role === 'mover' ? 8 : 14) : role === 'mover' ? 3 : 7;
+    const push = !lead && !t.visible && sim.time - t.seenAt > patience && !(wary && range > PUSH_WITHIN) && !resetting;
     if (push) {
       p = clone(t.pos);
       why = `${role}: closing on their last known position`;
     }
+    // Breakwater: nobody walks out into the front to get at them.
+    if (p && mirrored(c)) p = clearOfFront(c, p);
     const far = p ? hdistance(me.pos, p) : 0;
     return plan('engage', why, {
-      dest: p, stop: push ? 2 : 0.6, look: head(t.pos), strafe: true,
-      sprint: !t.visible && far > 10, launch: role !== 'cover' && !t.visible && far > 14, cast: gadget(c, t, role),
+      dest: p, stop: push ? 2 : 0.6, look: head(t.pos), strafe: true, peek: mirrored(c) && !push,
+      sprint: lead ? far > 9 : !t.visible && far > 10, launch: role !== 'cover' && !t.visible && far > 14, cast: gadget(c, t, role),
     });
   },
 };
@@ -1071,12 +1225,12 @@ const search: Behavior = {
   },
 };
 
-/** The player if standing, else the steadiest bot: where stragglers return to. */
+/** The player if standing and not gone on ahead of, else the steadiest bot: where stragglers return to. */
 export function anchor(c: Ctx): Actor {
   const human = c.allies.find((a) => a.human && a.life === 'alive');
-  if (human) return human;
+  if (human && !c.squad.ahead) return human;
   let lead = c.me;
-  for (const a of c.allies) if (a.life === 'alive' && a.id < lead.id) lead = a;
+  for (const a of c.allies) if (a.life === 'alive' && !a.human && a.id < lead.id) lead = a;
   return lead;
 }
 
@@ -1147,5 +1301,5 @@ const advance: Behavior = {
 };
 
 export const BEHAVIORS: readonly Behavior[] = [
-  downed, evade, zone, revive, follow, pursue, coverRescue, disengage, survive, order, engage, watchLane, recover, search, regroup, advance,
+  downed, evade, zone, revive, follow, pursue, coverRescue, recharge, disengage, survive, order, engage, watchLane, recover, search, regroup, advance,
 ];

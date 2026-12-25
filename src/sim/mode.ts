@@ -39,6 +39,11 @@ export interface RoundOutcome {
 export interface ModeRules {
   readonly id: 'range' | 'skirmish' | 'trios' | 'test';
   readonly allowReturns: boolean;
+  /**
+   * Two squads start apart with the same kit: bots hold their ground behind cover, recharge, and
+   * press only with an edge. Off in the rescue drill, where the fight is already one-sided.
+   */
+  readonly mirrored?: boolean;
   /** Create actors and the initial world state. */
   init(sim: Sim): void;
   preStep?(sim: Sim, cmds: ReadonlyMap<number, Command>): void;

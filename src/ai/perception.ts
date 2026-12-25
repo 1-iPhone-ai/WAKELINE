@@ -47,6 +47,8 @@ export interface Contact {
   chest: boolean;
   /** Last time this enemy was heard or seen firing. */
   firedAt: number;
+  /** Last time one of my own rounds broke their shield (the hit feedback everyone gets). */
+  crackedAt: number;
 }
 
 export interface KnownDevice {
@@ -105,7 +107,7 @@ function headOut(sim: Sim, o: Actor, head: Vec3): boolean {
 
 const blank = (id: number): Contact => ({
   id, pos: vec(), vel: vec(), downed: false, downedAt: 0, visible: false, seenAt: -100, updatedAt: -100, since: 0,
-  readyAt: Infinity, known: false, source: 'told', error: 0, head: false, chest: false, firedAt: -100,
+  readyAt: Infinity, known: false, source: 'told', error: 0, head: false, chest: false, firedAt: -100, crackedAt: -100,
 });
 
 function setDowned(c: Contact, downed: boolean, at: number): void {
@@ -351,6 +353,12 @@ export class Perception {
     c.error = sigma * 1.5;
     c.updatedAt = sim.time;
     c.source = 'hurt';
+  }
+
+  /** One of my rounds broke this enemy's shield. */
+  cracked(sim: Sim, victim: number): void {
+    const c = this.contacts.get(victim);
+    if (c) c.crackedAt = sim.time;
   }
 
   /** A squad report or sensor footprint: second-hand and a little off. */

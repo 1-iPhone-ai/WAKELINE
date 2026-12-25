@@ -67,8 +67,10 @@ frame, and software frames take 0.3 s or more.
 - Draw calls and triangle counts do not depend on the machine. How long a GPU takes to draw them
   has not been measured.
 - Not measured: a real GPU, the low and high presets, other resolutions, other browsers, memory use.
-- The figures are from commit `6c34f8e`. Bot behavior has changed since (the changes listed in
-  `PROGRESS.md`) and they were not taken again.
+- The figures are from commit `6c34f8e`. Bot behavior has changed since (listed under "Changes after
+  commit `6c34f8e`" in `PROGRESS.md`) and they were not taken again. The profiled encounter is a
+  Trios one; the latest changes, to Breakwater, leave all-bot Trios matches as they were (same output
+  on seeds 1-30).
 
 Sizes above 18 contestants stay labelled experimental in the menus until frame rate has been
 measured on real hardware and someone has played them.

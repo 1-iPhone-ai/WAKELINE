@@ -248,7 +248,7 @@ async function rescue() {
  */
 async function fight() {
   let taken = null;
-  for (const seed of [29, 40, 25]) {
+  for (const seed of [97, 74, 166]) {
     const { context, page, errors } = await open(`&mode=skirmish&seed=${seed}`, { game: { seed } });
     await playing(page, 'skirmish');
     await freezeOn(page, (s) => {

@@ -15,7 +15,7 @@ import { bestConsumable } from '../sim/combat/weapons';
 import type { Sim } from '../sim/sim';
 import { inReviveReach } from '../sim/squad/interact';
 import type { Actor, Device } from '../sim/types';
-import { atOnceWithin, BEHAVIORS, outOfTime, provoked } from './behaviors';
+import { atOnceWithin, BEHAVIORS, hurtFirst, outOfTime, provoked } from './behaviors';
 import type { Behavior, Ctx, Memory, Plan } from './behaviors';
 import {
   aimOff, aimPoint, bestSlot, chooseTarget, EFFECTIVE_RANGE, lookAngles, muzzleClear, newAim, newTrigger, pullTrigger,
@@ -93,6 +93,11 @@ export class Bot implements Member {
   private lastSwapAt = -100;
   private lastShieldCallAt = -100;
   private sawHurtAt = -100;
+  /** Peeking from half cover: ducked until then, and after that up at least until then. */
+  private duckUntil = -100;
+  private upUntil = -100;
+  private halfCover = false;
+  private checkedCoverAt = -100;
   /** When any enemy was last in view. */
   private visibleAt = -100;
   /** Id of the enemy under the crosshair this tick, or -1. */
@@ -124,7 +129,7 @@ export class Bot implements Member {
     this.steering = new Steering(nav, stats, rng);
     this.memory = {
       spot: null, spotGoal: '', spotAt: -100, spotThreat: vec(), side: rng.chance(0.5) ? 1 : -1, screenedAt: -100,
-      clearFor: -1, clearSince: 0, brokeOffAt: -100, rotating: 0, urgent: 0, arrived: 0, pullUntil: 0, breaking: null, follow: null, passed: null,
+      clearFor: -1, clearSince: 0, brokeOffAt: -100, closeAt: -100, rotating: 0, urgent: 0, arrived: 0, pullUntil: 0, breaking: null, follow: null, passed: null,
     };
   }
 
@@ -161,7 +166,8 @@ export class Bot implements Member {
     for (const e of sim.events) {
       if ((e.t === 'hit' || e.t === 'guardHit') && e.victim === me.id) {
         if (e.attacker !== null) this.senses.hurt(sim, me, e.attacker);
-      } else this.senses.hear(sim, me, e);
+      } else if (e.t === 'shieldBreak' && e.attacker === me.id) this.senses.cracked(sim, e.victim);
+      else this.senses.hear(sim, me, e);
     }
   }
 
@@ -230,6 +236,11 @@ export class Bot implements Member {
     for (const c of this.senses.contacts.values()) if (!c.downed && (!c.visible || c.known || sim.time >= c.readyAt)) threats.push(c);
     threats.sort((a, b) => rank(b) - rank(a) || a.id - b.id);
     squad.signAt = Math.max(squad.signAt, this.senses.noiseAt, ...threats.map((c) => c.updatedAt));
+    if (sim.rules.mirrored && squad.hasHuman) {
+      let first = me;
+      for (const a of allies) if (a.life === 'alive' && !a.human && a.id < first.id) first = a;
+      squad.followOrLead(sim, allies.find((a) => a.human && a.life === 'alive') ?? null, first);
+    }
     const eyes: Vec3[] = [];
     for (let i = 0; i < threats.length && eyes.length < 3; i++) {
       const c = threats[i]!;
@@ -292,7 +303,7 @@ export class Bot implements Member {
       // stopping for; running to catch a rival's wake, see atOnceWithin.
       const hurried = (plan.goal === 'follow' && me.move.boost) || plan.goal === 'disengage' ? 8
         : plan.goal === 'pursue' && target ? atOnceWithin(sim, plan.chase, target.id)
-        : plan.goal === 'zone' || plan.goal === 'evade' ? 18 : Infinity;
+        : plan.goal === 'zone' || plan.goal === 'evade' ? 18 : plan.toCover ? 7 : Infinity;
       if (target && plan.sprint && hdistance(me.pos, target.pos) > hurried) target = null;
       // A squadmate is waiting at the end of a follow: the only far-off enemy it stops to shoot is
       // one in the way there.
@@ -355,9 +366,13 @@ export class Bot implements Member {
       const r = this.steering.travel(sim, me, cmd, yaw, sprint, plan.crouch && near);
       this.travelYaw = r.travelYaw;
       this.faceYaw = r.faceYaw;
-      if (plan.crouch && !plan.dest) cmd.held |= Btn.Crouch;
+      // Behind cover to patch up: down on arrival too, or half cover hides nobody.
+      if (plan.crouch && (!plan.dest || (plan.toCover && r.arrived))) cmd.held |= Btn.Crouch;
       if (alive) {
-        if (target && plan.strafe && (r.arrived || !r.moving) && !me.heal) {
+        const atSpot = r.arrived || !r.moving;
+        const ducked = plan.peek && atSpot && this.peek(sim, me, cmd);
+        // Behind half cover the legs stay put: a side step would leave it.
+        if (target && plan.strafe && atSpot && !me.heal && !ducked && !(plan.peek && this.halfCover)) {
           this.steering.strafe(sim, me, cmd, yaw, target.pos, this.profile.strafe, plan.dest);
         }
         if (!committed) this.steering.separate(sim, me, cmd, yaw, allies);
@@ -388,6 +403,31 @@ export class Bot implements Member {
       this.hands(sim, me, target, plan, cmd);
     } else if (me.ability.preview && !this.cast) cmd.actions.push({ type: 'cancel' });
     void squad;
+  }
+
+  /**
+   * Behind something that hides a crouched body from the nearest known enemy: stand to shoot, duck
+   * between bursts, to reload and when hit. Returns true while ducked.
+   */
+  private peek(sim: Sim, me: Actor, cmd: Command): boolean {
+    const now = sim.time;
+    if (now - this.checkedCoverAt > 0.4) {
+      this.checkedCoverAt = now;
+      const eye = this.hot[0];
+      this.halfCover = !!eye && !T.canShoot(sim, eye, T.up(me.pos, 0.95)) && !T.canShoot(sim, eye, T.up(me.pos, 0.5))
+        && T.canShoot(sim, eye, T.up(me.pos, 1.55));
+    }
+    if (!this.halfCover) return false;
+    if (now >= this.duckUntil && now >= this.upUntil) {
+      this.duckUntil = now + this.rng.range(0.6, 1.3);
+      this.upUntil = this.duckUntil + this.rng.range(1.1, 2.2);
+    } else if (now >= this.duckUntil && (now - this.senses.hurtAt < 0.25 || me.reload)) {
+      this.duckUntil = now + this.rng.range(0.7, 1.4);
+      this.upUntil = this.duckUntil + this.rng.range(0.8, 1.6);
+    }
+    if (now >= this.duckUntil) return false;
+    cmd.held |= Btn.Crouch;
+    return true;
   }
 
   /** Take, open or call, a beat after arriving (the sim decides whether it works). */
@@ -487,7 +527,7 @@ export class Bot implements Member {
     else if (this.faceYaw !== null) yaw = this.faceYaw;
     // Running to catch a wake or out of a lost fight, keep facing the way the legs go or the sprint
     // (and the ride) drops.
-    else if (plan.sprint && this.travelYaw !== null && (!hurt || plan.chase !== null || plan.goal === 'disengage')) yaw = this.travelYaw;
+    else if (plan.sprint && this.travelYaw !== null && (!hurt || plan.chase !== null || plan.goal === 'disengage' || plan.toCover)) yaw = this.travelYaw;
     else if (hurt) at = T.up(hurt, 1.2);
     else if (plan.look) at = plan.look;
     else if (this.travelYaw !== null) yaw = this.travelYaw + Math.sin(sim.time * 1.7 + me.id) * 0.25;
@@ -579,6 +619,10 @@ export class Bot implements Member {
       }
     }
     this.warnOfSalt(sim, me, squad, allies, cmd);
+    if (squad.ahead && squad.movingUp && now - squad.lastCalloutAt >= 3.5) {
+      squad.movingUp = false;
+      squad.callout(sim, cmd, 'Moving up');
+    }
     if (me.shield === 0 && me.items.cell + me.items.pack === 0 && now - this.lastShieldCallAt > 25) {
       this.lastShieldCallAt = now;
       squad.callout(sim, cmd, 'Need shields');
@@ -636,27 +680,33 @@ export class Bot implements Member {
     const salt = T.outside(T.safeCircle(sim, 5), o.pos, 0);
     let close = 0;
     for (const c of this.senses.contacts.values()) if (!c.downed && sim.time - c.updatedAt < 5 && hdistance(c.pos, o.pos) < 14) close++;
+    // A call is carried out once patched up, and a bot that has to do that first says so.
+    const first = hurtFirst(sim, me);
+    const after = (text: string): string => (first ? `Patching up, then ${text[0]!.toLowerCase()}${text.slice(1)}` : text);
     switch (o.kind) {
       case 'push':
         if (salt) return no(`Salt's over ${where}`);
         if (busy) return no('Reviving first');
-        if (me.health + me.shield < 70) return no('Hurt, need a second');
+        if (me.health + me.shield < 70 || first) return no('Hurt, need a second');
         if (close >= 2) return no('Too exposed, two on it');
         return yes('Pushing up');
       case 'hold':
       case 'defend':
         if (salt) return no(`Salt's taking ${where}`);
         if (busy) return no('Reviving first');
-        return yes(`${o.kind === 'hold' ? 'Holding' : 'Covering'} ${where}${theirs ? `, you get ${theirs}` : ''}`);
+        return yes(after(`${o.kind === 'hold' ? 'Holding' : 'Covering'} ${where}${theirs ? `, you get ${theirs}` : ''}`));
       case 'route':
       case 'door':
         if (salt) return no(`Salt's over ${where}`);
         if (busy) return no('Reviving first');
-        if (theirs) return yes(`Covering ${where}, you get ${theirs}`);
-        return yes(o.kind === 'door' ? 'On the door' : `Moving to ${where}`);
-      case 'regroup':
+        if (theirs) return yes(after(`Covering ${where}, you get ${theirs}`));
+        return yes(after(o.kind === 'door' ? 'On the door' : `Moving to ${where}`));
+      case 'regroup': {
         if (busy) return no('Reviving first');
-        return outOfTime({ sim, memory: this.memory }, o.pos) ? no("Can't, salt's coming") : yes('On my way');
+        // Trios: going back would strand us. Breakwater: they stand where the salt is, or soon will be.
+        const cutOff = outOfTime({ sim, memory: this.memory }, o.pos) || (sim.rules.id !== 'trios' && salt);
+        return cutOff ? no("Can't, salt's coming") : yes(after('On my way'));
+      }
       case 'danger':
         return yes(`Watching ${where}`);
       case 'enemy': {

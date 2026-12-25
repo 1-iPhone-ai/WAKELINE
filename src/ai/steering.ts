@@ -81,6 +81,8 @@ export class Steering {
   private markAt = 0;
   private stuck = 0;
   private launching: { jumped: boolean; at: number; yaw: number } | null = null;
+  /** The last step found the body already there: whatever is left of an old route means nothing. */
+  private there = false;
   private nextLaunchCheck = 0;
 
   constructor(private readonly nav: NavGraph, stats: NavStats, private readonly rng: Rng) {
@@ -109,6 +111,7 @@ export class Steering {
 
   /** Remaining route for the debug overlay. */
   path(): Vec3[] {
+    if (this.there) return this.dest ? [clone(this.dest)] : [];
     const route = this.follower.path().map((w) => clone(w.pos));
     return route.length || !this.dest ? route : [clone(this.dest)];
   }
@@ -138,7 +141,8 @@ export class Steering {
 
   travel(sim: Sim, me: Actor, cmd: Command, viewYaw: number, sprint: boolean, crouch: boolean): Travel {
     const dest = this.dest;
-    if (!dest || this.arrived(me, dest)) {
+    this.there = !!dest && this.arrived(me, dest);
+    if (!dest || this.there) {
       this.stuck = 0;
       return ARRIVED;
     }

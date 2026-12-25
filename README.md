@@ -12,8 +12,8 @@ place, `src/config/game.ts` (`GAME_TITLE`).
 | --- | --- |
 | ![Sliding down the intake ramp toward the pipe](docs/captures/range-slide.jpg) | ![A downed teammate behind the winch being revived](docs/captures/rescue.jpg) |
 | Range: sliding down the intake ramp toward the pipe. | Rescue drill: Marlo is down behind the winch and Tansy is reviving them. |
-| ![Two enemies at the foot of the stairs, one firing](docs/captures/squad-fight.jpg) | ![A wake ribbon along the range's wake lane](docs/captures/wake-lane.jpg) |
-| Breakwater: two enemies at the foot of the stairs, one firing, and a teammate on the steps. | Range: the demonstrator's slide-jump has left a wake to follow. |
+| ![A downed teammate beside the player and two enemies by the stairs, one firing](docs/captures/squad-fight.jpg) | ![A wake ribbon along the range's wake lane](docs/captures/wake-lane.jpg) |
+| Breakwater: both teammates are down, and two enemies stand by the stairs, one of them firing. | Range: the demonstrator's slide-jump has left a wake to follow. |
 
 The pictures are of the built game in headless Chromium with software rendering, taken by
 `scripts/capture.mjs`, which plays the game by script and turns the view through its debug hooks.
@@ -46,6 +46,16 @@ Choose the Trios size under Settings > Gameplay (6 squads by default). Fewer tha
 the 550 m Basin; 9 or more play on the 800 m Wide Basin. More than 6 squads is labelled
 experimental. Breakwater can add a third squad part way through (Settings > Gameplay > Third-party
 attack).
+
+## Breakwater
+
+- **Your teammates.** They come to you when you are in a fight. If you stay put for ten seconds with
+  nothing happening, they say "Moving up" and go; a call of yours (regroup, hold ground, push and so
+  on) holds them to it for as long as it runs. A badly hurt teammate patches up before it goes, or
+  says that it cannot.
+- **Pace.** Without an edge the bots trade from cover, so the first fighter often takes most of a
+  minute to fall. The salt front starts to close at 55 s. In all-bot play on normal the median round
+  is 78 s.
 
 ## Trios
 
@@ -157,7 +167,9 @@ npm run smoke -- --no-build            # reuse dist/
 ```
 
 **Seeded all-bot matches.** Flags matches that do not finish, stuck or dithering bots, illegal
-returns and, in Trios, a long spell without a hit. Exit code 1 if anything is flagged.
+returns and, in Trios, a long spell without a hit. Exit code 1 if anything is flagged. For Breakwater
+it also prints round lengths, how many rounds reach the salt front or are drawn, and when the first
+fighter goes down.
 
 ```bash
 npm run matches -- --mode skirmish --count 30

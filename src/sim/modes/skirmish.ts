@@ -138,7 +138,11 @@ export function createSkirmishRules(setup: RulesSetup): ModeRules {
     if (countBits(standingSquads(sim)) < 2) return;
     const spawns = sim.map.spawns.third!;
     // Same ultimate charge as everyone else had when they entered.
-    order.forEach((s, i) => chargeForRound(addActor(sim, 2, s, spawns[i]!, false), sim.time));
+    order.forEach((s, i) => {
+      const a = addActor(sim, 2, s, spawns[i]!, false);
+      if (setup.drill) a.ability.ultimateReadyAt += sim.time; // the specialist's own figure, as the drill's squads had
+      else chargeForRound(a, sim.time);
+    });
     arrivedAt = sim.time;
     sim.metrics.thirdParty++;
   }
@@ -146,6 +150,7 @@ export function createSkirmishRules(setup: RulesSetup): ModeRules {
   return {
     id: 'skirmish',
     allowReturns: false,
+    mirrored: !setup.drill,
 
     init(sim: Sim): void {
       thirdAt = Infinity;

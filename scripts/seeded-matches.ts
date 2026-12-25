@@ -3,7 +3,8 @@
  * mode's time limit), bots that stand still while they have somewhere to go, bots that keep changing
  * their mind without getting anywhere, illegal returns, crashes and Trios matches with a long spell
  * in which nobody hits anybody. Trios matches also
- * report how the match went. Re-run a failing match with
+ * report how the match went, and skirmishes how long their rounds ran, how many reached the salt
+ * front, how many were drawn and when the first fighter went down. Re-run a failing match with
  * `--seed <n> --count 1`; add `--events 1` to list its downs, eliminations and returns.
  *
  *   npm run matches -- --mode trios --count 10 --seed 1 --difficulty normal
@@ -13,6 +14,7 @@ import { Session } from '../src/app/session';
 import type { ModeId } from '../src/app/contracts';
 import { DT } from '../src/config/game';
 import { SPECIALIST_IDS } from '../src/config/specialists';
+import { SALT_FRONT } from '../src/config/tuning';
 import { distance, hdistance } from '../src/core/math';
 import type { Vec3 } from '../src/core/math';
 import type { Actor } from '../src/sim/types';
@@ -70,6 +72,10 @@ interface Report {
   trios: Trios | null;
   /** Seconds each round of the match lasted. */
   rounds: number[];
+  /** Rounds of this match that nobody won. */
+  draws: number;
+  /** Seconds into each round at which the first fighter went down; rounds with no down are left out. */
+  firstDowns: number[];
 }
 
 const armedWith = (a: Actor): boolean => a.weapons.some((w) => w !== null && w.id !== 'dart');
@@ -102,6 +108,9 @@ function play(mode: ModeId, seed: number): Report {
   let abilities = 0;
   let earlyOut = 0;
   const rounds: number[] = [];
+  let draws = 0;
+  const firstDowns: number[] = [];
+  let opened = false;
   const name = (id: number): string => `${s.sim.actor(id)?.name}#${s.sim.actor(id)?.squad}`;
   /** Who held a real gun before the step: an elimination in the same step empties their hands. */
   const hadGun = new Set<number>();
@@ -119,6 +128,10 @@ function play(mode: ModeId, seed: number): Report {
         involved.set(e.victim, s.time);
         involved.set(e.attacker, s.time);
       } else if (e.t === 'down') {
+        if (!opened) {
+          opened = true;
+          firstDowns.push(s.sim.time);
+        }
         downs++;
         if (trios && !hadGun.has(e.victim)) unarmedDowns++;
         log.push(`${s.time.toFixed(0)}s ${name(e.victim)} down by ${e.attacker === null ? e.source : name(e.attacker)}`);
@@ -134,11 +147,17 @@ function play(mode: ModeId, seed: number): Report {
       else if (e.t === 'wakeStart') wakes++;
       else if (e.t === 'ability') abilities++;
       else if (e.t === 'round') {
-        if (e.phase === 'end') rounds.push(s.sim.time);
+        if (e.phase === 'end') {
+          rounds.push(s.sim.time);
+          if (e.winner === null) draws++;
+        }
+        opened = false;
         anchor.clear();
         minds.clear();
       }
     }
+    // Between rounds nothing moves and the clock stands still: sampling then would count one moment over and over.
+    if (s.outcome) continue;
     if (Math.round(s.time / DT) % 6 === 0) {
       for (const a of s.sim.actors) {
         const d = a.life === 'alive' && !a.dive ? s.bots.debug(a.id) : null;
@@ -222,7 +241,7 @@ function play(mode: ModeId, seed: number): Report {
       `abilities ${abilities}${problems}`;
   }
   if (showEvents) line += `\n      ${log.join('\n      ')}`;
-  return { seed, ok, line, trios: info, rounds };
+  return { seed, ok, line, trios: info, rounds, draws, firstDowns };
 }
 
 /** Spread of the Trios figures over all the matches played. */
@@ -252,13 +271,19 @@ const started = performance.now();
 for (const mode of modes) {
   const played: Trios[] = [];
   const rounds: number[] = [];
+  const firstDowns: number[] = [];
+  let draws = 0;
   for (let i = 0; i < count; i++) {
     const seed = firstSeed + i;
     try {
       const r = play(mode, seed);
       if (!r.ok) failures++;
       if (r.trios) played.push(r.trios);
-      else rounds.push(...r.rounds);
+      else {
+        rounds.push(...r.rounds);
+        draws += r.draws;
+        firstDowns.push(...r.firstDowns);
+      }
       console.log(`${r.ok ? 'ok  ' : 'FLAG'} ${r.line}`);
     } catch (err) {
       failures++;
@@ -268,6 +293,11 @@ for (const mode of modes) {
   if (played.length > 1) console.log(overall(played).join('\n'));
   if (rounds.length > 1) {
     console.log(`${mode} over ${rounds.length} rounds: length median ${median(rounds).toFixed(0)}s, range ${Math.min(...rounds).toFixed(0)}-${Math.max(...rounds).toFixed(0)}s`);
+    if (mode === 'skirmish') {
+      const share = (n: number): string => `${n} (${((100 * n) / rounds.length).toFixed(0)}%)`;
+      console.log(`  reached the salt front at ${SALT_FRONT.startTime}s: ${share(rounds.filter((t) => t > SALT_FRONT.startTime).length)}; draws: ${share(draws)}`);
+      if (firstDowns.length) console.log(`  first down: median ${median(firstDowns).toFixed(0)}s into the round`);
+    }
   }
 }
 console.log(`${modes.join(', ') || 'no match modes available'}: ${failures} flagged, ${((performance.now() - started) / 1000).toFixed(1)}s wall time`);

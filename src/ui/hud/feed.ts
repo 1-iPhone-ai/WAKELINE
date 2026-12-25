@@ -87,6 +87,8 @@ export class Feed {
           return { text: `${whoName(f, e.victim)} was eliminated${log ? ' · recover their flight log' : ''}`, icon: log ? logIcon() : crossIcon(), tone: 'bad' };
         }
         if (e.attacker !== me.id && mine(e.attacker)) return { text: `${whoName(f, e.attacker!)} eliminated ${whoName(f, e.victim)}`, tone: 'good', color };
+        // Breakwater: a loss to the salt or a third squad is news as well; the bots act on it.
+        if (e.attacker !== me.id && f.sim.rules.id === 'skirmish') return { text: `${whoName(f, e.victim)} was eliminated` };
         return null;
       }
       case 'revived':
