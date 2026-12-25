@@ -297,10 +297,12 @@ function spawns(b: MapBuilder): void {
   b.spawn('drillAllies', 3.6, 2.41, 15.6, 0);
   b.spawn('drillAllies', 3, 0.01, -15.6, 0);
   b.spawn('drillAllies', -3.6, 2.41, 15.6, 0);
-  // The squad that put them there: walkway, north gate, back lane. How soon they can get at the
-  // player is the drill's difficulty (tests/ai-gaps holds it in a band).
+  // The squad that put them there: walkway and back lane ahead of you, and one lying up behind a
+  // crate west of the intake ramp, out of your sight, watching the ground the ramp comes down to,
+  // where the ribbon you leave can be seen and ridden after you. How soon they can get at the player
+  // is the drill's difficulty (tests/ai-gaps holds it in a band).
   b.spawn('drillEnemies', 12, 3.21, -27.6, Math.PI);
-  b.spawn('drillEnemies', 0, 0.01, -40, Math.PI);
+  b.spawn('drillEnemies', -11, 0.01, 5.8, -0.9);
   b.spawn('drillEnemies', 30, 0.01, -20, Math.PI / 2);
 }
 

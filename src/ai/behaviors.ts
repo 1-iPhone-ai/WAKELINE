@@ -118,6 +118,10 @@ export interface Ctx {
   reachable(p: Vec3): boolean;
   /** How far that walk would be, or Infinity. */
   walk(p: Vec3): number;
+  /** The wake the plan in hand is chasing down, if it is a chase. */
+  chasing: number | null;
+  /** The goal of the plan in hand: a choice already made is given up a little less readily than taken. */
+  goal: string | null;
 }
 
 export interface Behavior {
@@ -227,13 +231,25 @@ const lastCircle = (z: Zone): boolean => z.next.r <= 1;
 /** In the last circle, how near the point counts as being there. */
 const lastReach = (z: Zone): number => Math.max(4, z.current.r * 0.35);
 /** The ground to stay on once set off: inside the coming circle, or near the last one's point. */
-const coming = (z: Zone): Circle => (lastCircle(z) ? { x: z.next.x, z: z.next.z, r: lastReach(z) } : z.next);
+export const coming = (z: Zone): Circle => (lastCircle(z) ? { x: z.next.x, z: z.next.z, r: lastReach(z) } : z.next);
+
+/**
+ * Trios: the player is still outside the coming circle and there is time to get there after them, so
+ * the squad stays with them instead of setting off for the edge on its own. Once this bot could not
+ * leave any later (its `urgent` phase) it goes, player or not.
+ */
+function holdingWithPlayer(c: Ctx): boolean {
+  const z = c.sim.zone;
+  if (!trios(c) || !z?.active || z.shrinkStart === Infinity || c.memory.urgent === z.phase) return false;
+  const lead = anchor(c);
+  return lead.human && T.outside(coming(z), lead.pos, 0);
+}
 
 /**
  * No time left for an errand that leads out again: going in could not be left any later, and `p`
  * lies outside the ground to be on.
  */
-export function outOfTime(c: Ctx, p: Vec3): boolean {
+export function outOfTime(c: Pick<Ctx, 'sim' | 'memory'>, p: Vec3): boolean {
   const z = c.sim.zone;
   return !!z?.active && z.shrinkStart !== Infinity && c.memory.urgent === z.phase && T.outside(coming(z), p, 0);
 }
@@ -269,6 +285,7 @@ const zone: Behavior = {
     // And what has become urgent stays so, though each step in shortens the way still to go.
     if (left < travel + 12) c.memory.urgent = z.phase;
     const urgent = c.memory.urgent === z.phase;
+    if (holdingWithPlayer(c)) return 0;
     if (urgent || travel > 8) c.memory.rotating = z.phase;
     const score = urgent ? 650 : c.memory.rotating === z.phase ? 340 : 0;
     // Released right at the edge, the next errand's first steps would as often as not cross it again.
@@ -452,9 +469,12 @@ const follow: Behavior = {
       pass(c, w.creator, ` to ${t.name}`, `${o.kind === 'hold' ? 'holding' : 'defending'} where told`);
       return 0;
     }
-    // Above a standing call and a distant fight; the rescuer goes this way rather than any other
-    // (short of going straight in for someone bleeding out).
-    return r.rescuer === c.me.id ? 735 : 600;
+    // The rescuer goes this way rather than any other, short of a fight right beside it or going
+    // straight in for someone bleeding out. Whoever covers them does not even stop for that fight:
+    // the ribbon is gone in seconds, so it gets on and shoots what it can as it goes. Badly hurt, or
+    // with the salt pressing, it looks after itself first.
+    if (r.rescuer === c.me.id) return 735;
+    return hp(c.me) < 45 || zone.score(c) >= 650 ? 600 : 770;
   },
   plan(c) {
     const { me, sim, memory } = c;
@@ -481,6 +501,8 @@ const follow: Behavior = {
 /** Closer than this a quarry is simply fought; farther than this their wake does not reach. */
 const CHASE_NEAR = 8;
 const CHASE_FAR = 45;
+/** On the way down a ribbon, anyone but whoever laid it has to be all but touching to be turned on. */
+const CHASE_TURN = 3;
 /** Metres of ribbon that must lie ahead of the point of joining for the ride to be worth the trip. */
 const CHASE_RUN = 4;
 
@@ -516,6 +538,15 @@ function entryTo(w: Wake, seen: SeenWake, p: Vec3): { at: Vec3; left: number } |
 }
 
 /**
+ * How near an enemy in view has to be before they are dealt with there and then. A bot chasing down
+ * a wake (`chase`, its id) stays after whoever laid it, and runs past anyone else it can.
+ */
+export function atOnceWithin(sim: Sim, chase: number | null, who: number): number {
+  const wake = chase === null ? undefined : sim.wakes.find((w) => w.id === chase);
+  return wake && wake.creator !== who ? CHASE_TURN : CHASE_NEAR;
+}
+
+/**
  * A hostile wake this bot has seen, that runs after whoever laid it and can be got onto before it
  * fades. All that is judged is the seen part: the rest of the ribbon, and where it is going, is not
  * known. Taking it is a choice: see `holdBack`.
@@ -547,12 +578,13 @@ function chaseOf(c: Ctx): Chase | null {
     const entry = entryTo(w, seen, me.pos);
     if (!entry) continue;
     // On it before it fades, the long way round if the straight one is walled off.
-    const spare = (w.until - sim.time - 0.6) * MOVE.sprintSpeed;
+    const spare = (w.until - sim.time - 0.2) * MOVE.sprintSpeed;
     let run = hdistance(me.pos, entry.at);
     if (run > spare) continue;
     if (run > 2 && !T.walkable(sim, me.pos, entry.at)) run = c.walk(entry.at);
-    // And only if getting on and riding is no longer than just walking there.
-    if (run > spare || (run > 3 && run + entry.left / WAKE.boostMultiplier > c.walk(to) + 1)) continue;
+    // And only if getting on and riding is not much longer than just walking there: the speed it
+    // gives makes up a few metres out of the way.
+    if (run > spare || (run > 3 && run + entry.left / WAKE.boostMultiplier > c.walk(to) + 4)) continue;
     const no = holdBack(c, w, seen);
     if (no) pass(c, w.creator, '', no);
     else return { wake: w, quarry, entry: entry.at, end: to };
@@ -567,6 +599,8 @@ function holdBack(c: Ctx, w: Wake, seen: SeenWake): string | null {
   if (!me.weapons.some((g) => g && g.ammo > 0)) return 'nothing loaded';
   const end = w.points[seen.head]!;
   if (T.outside(T.safeCircle(sim, 5), end, 0)) return 'it runs out into the salt';
+  // Heads are counted before setting off; once after them, it does not think better of it half way.
+  if (c.chasing === w.id) return null;
   // Those at or beyond its far end; anyone coming up behind is not waiting there.
   const along = hdir(w.points[seen.tail]!, end);
   const waiting = c.threats.filter((t) => sim.time - t.updatedAt < 6 && hdistance(t.pos, end) < 12
@@ -919,25 +953,38 @@ const PICK_FIGHT = 32;
 /** A squad that has just broken off a fight takes on only what is right on top of it. */
 const pickFight = (c: Ctx): number => (c.sim.time < c.squad.resetUntil ? PICK_FIGHT / 2 : PICK_FIGHT);
 
+/** Who there is to fight. */
+function opponent(c: Ctx): Contact | undefined {
+  const fresh = (t: Contact): boolean => t.visible || c.sim.time - t.updatedAt <= 7;
+  if (!trios(c)) {
+    const t = c.threats[0];
+    return t && fresh(t) ? t : undefined;
+  }
+  // With five other squads about, fights on the doorstep are taken; the rest are left alone. One too
+  // far off to bother with does not hide a nearer one, even where it is the greater concern.
+  const calm = !provoked(c.sim, c.me, c.allies);
+  const near = Math.min(pickFight(c), longest(c.me));
+  const on = c.goal === 'engage';
+  return c.threats.find((t) => {
+    const reach = calm ? near : t.visible || on ? 90 : 60;
+    // A fight taken on is kept a few metres past where one would be started, and through a lost glimpse.
+    return fresh(t) && hdistance(c.me.pos, t.pos) <= (on && reach > 0 ? reach + 8 : reach);
+  });
+}
+
 const engage: Behavior = {
   goal: 'engage',
   score(c) {
-    const t = c.threats[0];
-    if (c.me.life !== 'alive' || !t) return 0;
-    if (!t.visible && c.sim.time - t.updatedAt > 7) return 0;
-    if (trios(c)) {
-      // With five other squads about, fights on the doorstep are taken; the rest are left alone.
-      const d = hdistance(c.me.pos, t.pos);
-      if (!provoked(c.sim, c.me, c.allies)) {
-        if (d > Math.min(pickFight(c), longest(c.me))) return 0;
-      } else if (d > (t.visible ? 90 : 60)) return 0;
-    }
-    if (t.visible && hdistance(c.me.pos, t.pos) < 8) return 760;
+    const t = c.me.life === 'alive' ? opponent(c) : undefined;
+    if (!t) return 0;
+    // Someone right on top is answered at once, and in Trios not forgotten the instant they duck.
+    const there = t.visible || (trios(c) && c.goal === 'engage' && c.sim.time - t.seenAt < 1);
+    if (there && hdistance(c.me.pos, t.pos) < atOnceWithin(c.sim, c.chasing, t.id)) return 760;
     return t.visible ? 480 : 400;
   },
   plan(c) {
     const { me, sim, memory } = c;
-    const t = c.threats[0]!;
+    const t = opponent(c)!;
     const role = c.squad.roles.get(me.id) ?? 'mover';
     const prefer = Math.max(7, Math.min(24, gunRange(me)));
     const from = hdir(t.pos, me.pos);
@@ -996,15 +1043,28 @@ const recover: Behavior = {
   },
 };
 
+/**
+ * Who is worth going to look for: in Trios the first of those near enough to be worth starting on.
+ * A search already under way carries on a few metres further, or a path that doubles back round an
+ * obstacle would call it off with one step and on again with the next.
+ */
+function sought(c: Ctx): Contact | undefined {
+  if (!trios(c)) return c.threats[0];
+  const reach = (provoked(c.sim, c.me, c.allies) ? 60 : PICK_FIGHT) + (c.goal === 'search' ? 8 : 0);
+  return c.threats.find((t) => hdistance(c.me.pos, t.pos) <= reach);
+}
+
 const search: Behavior = {
   goal: 'search',
   score(c) {
     if (c.me.life !== 'alive') return 0;
-    if (c.threats.length && !(trios(c) && hdistance(c.me.pos, c.threats[0]!.pos) > (provoked(c.sim, c.me, c.allies) ? 60 : PICK_FIGHT))) return 200;
-    return c.senses.noise && c.sim.time - c.senses.noiseAt < 5 && hdistance(c.me.pos, c.senses.noise) < 45 ? 180 : 0;
+    if (sought(c)) return 200;
+    // The same margin for a noise: shots come from all over a fight, either side of any one line.
+    const reach = trios(c) && c.goal === 'search' ? 60 : 45;
+    return c.senses.noise && c.sim.time - c.senses.noiseAt < 5 && hdistance(c.me.pos, c.senses.noise) < reach ? 180 : 0;
   },
   plan(c) {
-    const t = c.threats[0];
+    const t = sought(c) ?? c.threats[0];
     const at = t ? t.pos : c.senses.noise!;
     const why = t ? `checking where ${c.sim.actor(t.id)?.name ?? 'they'} was last ${t.source === 'sight' ? 'seen' : 'reported'}` : 'investigating a noise';
     return plan('search', why, { dest: clone(at), stop: 3, look: head(at), launch: true });
@@ -1023,11 +1083,11 @@ export function anchor(c: Ctx): Actor {
 /**
  * Where to go for a squadmate at `p`. Trios: a bot that has set off for the coming circle does not
  * walk back out to one still outside it, only to be turned round again: it waits inside the edge
- * (null: here will do).
+ * (null: here will do). The player it goes back to for as long as there is time.
  */
 function keptIn(c: Ctx, p: Vec3): Vec3 | null {
   const z = c.sim.zone;
-  if (!trios(c) || !z?.active || z.shrinkStart === Infinity) return p;
+  if (!trios(c) || !z?.active || z.shrinkStart === Infinity || holdingWithPlayer(c)) return p;
   if (c.memory.rotating !== z.phase && c.memory.arrived !== z.phase) return p;
   const ground = coming(z);
   const margin = Math.min(6, ground.r * 0.3);
@@ -1050,7 +1110,8 @@ const regroup: Behavior = {
       // With nothing pressing, close up rather than linger over old sightings or patching up.
       if (d > 30 && !underThreat(c) && c.threats.every((t) => hdistance(c.me.pos, t.pos) > 15 || c.sim.time - t.updatedAt > 4)) return 450;
     }
-    return d > 28 ? 220 : 0;
+    // Once turned back it comes well in, or a step either side of one line would send it off again.
+    return d > (trios(c) && c.goal === 'regroup' ? 20 : 28) ? 220 : 0;
   },
   plan(c) {
     const lead = anchor(c);

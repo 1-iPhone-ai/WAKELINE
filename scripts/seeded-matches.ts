@@ -68,6 +68,8 @@ interface Report {
   ok: boolean;
   line: string;
   trios: Trios | null;
+  /** Seconds each round of the match lasted. */
+  rounds: number[];
 }
 
 const armedWith = (a: Actor): boolean => a.weapons.some((w) => w !== null && w.id !== 'dart');
@@ -99,6 +101,7 @@ function play(mode: ModeId, seed: number): Report {
   let zoneDeaths = 0;
   let abilities = 0;
   let earlyOut = 0;
+  const rounds: number[] = [];
   const name = (id: number): string => `${s.sim.actor(id)?.name}#${s.sim.actor(id)?.squad}`;
   /** Who held a real gun before the step: an elimination in the same step empties their hands. */
   const hadGun = new Set<number>();
@@ -131,6 +134,7 @@ function play(mode: ModeId, seed: number): Report {
       else if (e.t === 'wakeStart') wakes++;
       else if (e.t === 'ability') abilities++;
       else if (e.t === 'round') {
+        if (e.phase === 'end') rounds.push(s.sim.time);
         anchor.clear();
         minds.clear();
       }
@@ -213,12 +217,12 @@ function play(mode: ModeId, seed: number): Report {
   } else {
     const wake = s.wakeRecord(); // whole match: the sim's counters only cover the last round
     line =
-      `${mode} seed ${seed}: ${winner} in ${s.time.toFixed(0)}s, rounds ${s.round}, downs ${downs}, revives ${revives}, ` +
+      `${mode} seed ${seed}: ${winner} in ${s.time.toFixed(0)}s, rounds ${s.round} (${rounds.map((t) => t.toFixed(0)).join('/')}s), downs ${downs}, revives ${revives}, ` +
       `zone deaths ${zoneDeaths}, wakes ${wakes}, follows ${wake.alliedFollows}+${wake.enemyFollows}, missed jumps ${wake.missedJumps}, ` +
       `abilities ${abilities}${problems}`;
   }
   if (showEvents) line += `\n      ${log.join('\n      ')}`;
-  return { seed, ok, line, trios: info };
+  return { seed, ok, line, trios: info, rounds };
 }
 
 /** Spread of the Trios figures over all the matches played. */
@@ -247,12 +251,14 @@ let failures = 0;
 const started = performance.now();
 for (const mode of modes) {
   const played: Trios[] = [];
+  const rounds: number[] = [];
   for (let i = 0; i < count; i++) {
     const seed = firstSeed + i;
     try {
       const r = play(mode, seed);
       if (!r.ok) failures++;
       if (r.trios) played.push(r.trios);
+      else rounds.push(...r.rounds);
       console.log(`${r.ok ? 'ok  ' : 'FLAG'} ${r.line}`);
     } catch (err) {
       failures++;
@@ -260,6 +266,9 @@ for (const mode of modes) {
     }
   }
   if (played.length > 1) console.log(overall(played).join('\n'));
+  if (rounds.length > 1) {
+    console.log(`${mode} over ${rounds.length} rounds: length median ${median(rounds).toFixed(0)}s, range ${Math.min(...rounds).toFixed(0)}-${Math.max(...rounds).toFixed(0)}s`);
+  }
 }
 console.log(`${modes.join(', ') || 'no match modes available'}: ${failures} flagged, ${((performance.now() - started) / 1000).toFixed(1)}s wall time`);
 process.exitCode = failures ? 1 : 0;

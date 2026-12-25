@@ -5,7 +5,7 @@
  * nothing about how it ends is scripted.
  */
 import type { SpecialistId } from '../../config/specialists';
-import { SPECIALIST_IDS } from '../../config/specialists';
+import { SPECIALIST_IDS, SPECIALISTS } from '../../config/specialists';
 import { MOVE, SALT_FRONT } from '../../config/tuning';
 import { clone } from '../../core/math';
 import { FRONT_CENTERS } from '../../maps/breakwater';
@@ -25,6 +25,11 @@ export const SKIRMISH = {
   squeezeEnd: 108,
   /** Hard stop: the round is a draw and is replayed. */
   timeCap: 120,
+  /**
+   * Rounds are often over within half a minute, so ultimates start further charged than the
+   * specialists' own figure and are ready after about 15 s. The drill keeps the specialists' figure.
+   */
+  ultimateStartCharge: 0.75,
   /** The drill's opponents start with spent shields and no frags: clearing them is a fair fight. */
   drillEnemy: { shield: 0, frags: 0 },
   /** The drill's rescue counts once the revived ally has stayed on their feet this long. */
@@ -49,6 +54,11 @@ function addActor(sim: Sim, squad: number, specialist: SpecialistId, spawn: Spaw
   applyLoadout(a, SKIRMISH.loadout);
   sim.actors.push(a);
   return a;
+}
+
+/** Charge the ultimate as an ordinary round starts it, counting from `now`. */
+function chargeForRound(a: Actor, now: number): void {
+  a.ability.ultimateReadyAt = now + SPECIALISTS[a.specialist].ultimate.cooldown * (1 - SKIRMISH.ultimateStartCharge);
 }
 
 /** Bit i is set while squad i has a member on their feet. */
@@ -81,7 +91,7 @@ export function createSkirmishRules(setup: RulesSetup): ModeRules {
     const groups = decided % 2 === 0 ? ['a', 'b'] : ['b', 'a'];
     groups.forEach((group, squad) => {
       const spawns = sim.map.spawns[group]!;
-      order.forEach((s, i) => addActor(sim, squad, s, spawns[i]!, setup.human && squad === 0 && i === 0));
+      order.forEach((s, i) => chargeForRound(addActor(sim, squad, s, spawns[i]!, setup.human && squad === 0 && i === 0), 0));
     });
   }
 
@@ -127,11 +137,8 @@ export function createSkirmishRules(setup: RulesSetup): ModeRules {
     // No point walking into a round that is already decided.
     if (countBits(standingSquads(sim)) < 2) return;
     const spawns = sim.map.spawns.third!;
-    order.forEach((s, i) => {
-      const a = addActor(sim, 2, s, spawns[i]!, false);
-      // Same ultimate charge as everyone else had when they entered.
-      a.ability.ultimateReadyAt += sim.time;
-    });
+    // Same ultimate charge as everyone else had when they entered.
+    order.forEach((s, i) => chargeForRound(addActor(sim, 2, s, spawns[i]!, false), sim.time));
     arrivedAt = sim.time;
     sim.metrics.thirdParty++;
   }

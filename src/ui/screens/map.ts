@@ -65,6 +65,15 @@ function label(g: CanvasRenderingContext2D, text: string, x: number, y: number, 
   g.fillText(text, x, y);
 }
 
+/** The first of these places where the text would cover nothing already there, else the first. Takes it. */
+function claim(g: CanvasRenderingContext2D, text: string, size: number, spots: readonly (readonly [number, number])[]): [number, number] {
+  setFont(g, size);
+  const half = g.measureText(text).width / 2;
+  const [x, y] = spots.find(([cx, cy]) => free(cx - half, cy - size / 2, cx + half, cy + size / 2)) ?? spots[0]!;
+  taken.push(x - half, y - size / 2, x + half, y + size / 2);
+  return [x, y];
+}
+
 /**
  * Where a flight log's name goes: the first spot round its diamond that covers no icon or name,
  * such as a station it lies beside, kept inside `minX..maxX`. The spot is then taken.
@@ -76,10 +85,7 @@ function logSpot(g: CanvasRenderingContext2D, text: string, x: number, y: number
   const offsets = carried
     ? [[0, -13 * scale], [side, 0], [-side, 0], [0, -26 * scale]]
     : [[0, 15 * scale], [0, -14 * scale], [side, 0], [-side, 0], [0, 28 * scale], [0, -27 * scale]];
-  const spots = offsets.map(([dx, dy]): [number, number] => [clamp(x + dx!, minX + half, maxX - half), y + dy!]);
-  const spot = spots.find(([cx, cy]) => free(cx - half, cy - size / 2, cx + half, cy + size / 2)) ?? spots[0]!;
-  taken.push(spot[0] - half, spot[1] - size / 2, spot[0] + half, spot[1] + size / 2);
-  return spot;
+  return claim(g, text, size, offsets.map(([dx, dy]): [number, number] => [clamp(x + dx!, minX + half, maxX - half), y + dy!]));
 }
 
 /** An up-pointing arrow rotated to the actor's heading. */
@@ -283,16 +289,33 @@ export function drawFullMap(g: CanvasRenderingContext2D, image: MapImage, sim: S
     const r = (calling.has(st.id) ? 17 : 9) * scale;
     taken.push(px(st.pos.x) - r, pz(st.pos.z) - r - scale, px(st.pos.x) + r, pz(st.pos.z) + r);
   }
-  for (const a of sim.actors) {
-    if (a.squad !== me.squad || a.life === 'out') continue;
+  const squad = sim.actors.filter((a) => a.squad === me.squad && a.life !== 'out');
+  for (const a of squad) {
     const x = px(a.pos.x);
     const y = pz(a.pos.z);
     taken.push(x - 9 * scale, y - 9 * scale, x + 9 * scale, y + 9 * scale);
-    if (a.id !== me.id) taken.push(x - 20 * scale, y + 10 * scale, x + 20 * scale, y + 22 * scale);
   }
   for (const p of sim.pings) {
     if (p.squad === me.squad) taken.push(px(p.pos.x) - 8 * scale, pz(p.pos.z) - 8 * scale, px(p.pos.x) + 8 * scale, pz(p.pos.z) + 8 * scale);
   }
+  // The landing mark and its word, then each squadmate's name, under their arrow or else above it.
+  // A squad drops in close together, often right over a district's name.
+  const target = me.dive?.target;
+  let landing: { text: string; color: string; at: [number, number] } | null = null;
+  if (target) {
+    const x = px(target.x);
+    const y = pz(target.z);
+    taken.push(x - 9 * scale, y - 9 * scale, x + 9 * scale, y + 9 * scale);
+    const far = beyondGlide(sim, me, target);
+    const text = far ? 'LANDING: OUT OF REACH' : 'LANDING';
+    const at = claim(g, text, 11 * scale, [17, -17, 30].map((dy): [number, number] => [x, y + dy * scale]));
+    landing = { text, color: far ? '#ffc56b' : '#8ff6e2', at };
+  }
+  const names = squad.filter((a) => a.id !== me.id).map((a) => {
+    const x = px(a.pos.x);
+    const y = pz(a.pos.z);
+    return { a, at: claim(g, a.name, 12 * scale, [16, 29, 42, -16, -29, 55].map((dy): [number, number] => [x, y + dy * scale])) };
+  });
   // Flight logs: their diamonds sit where they are; their names move aside for all of the above.
   // A carried log rides just above its carrier's arrow.
   const logMarks = logs.map((l) => {
@@ -302,7 +325,13 @@ export function drawFullMap(g: CanvasRenderingContext2D, image: MapImage, sim: S
     const who = l.owner?.name ?? 'Log';
     return { x, y, carried: !!l.holder, text: l.holder ? `${who} · carried` : `${who} · ${clock(l.left)}` };
   }).map((m) => ({ ...m, at: logSpot(g, m.text, m.x, m.y, m.carried, 11 * scale, scale, ox, ox + image.width * k) }));
-  for (const area of sim.map.areas) label(g, area.name.toUpperCase(), px(area.center.x), pz(area.center.z), 13 * scale, 'rgba(242,236,224,.86)');
+  for (const area of sim.map.areas) {
+    const x = px(area.center.x);
+    const y = pz(area.center.z);
+    const name = area.name.toUpperCase();
+    const at = claim(g, name, 13 * scale, [0, -20, 20, -36, 36].map((dy): [number, number] => [x, y + dy * scale]));
+    label(g, name, at[0], at[1], 13 * scale, 'rgba(242,236,224,.86)');
+  }
   const size = 11 * scale;
   for (const mk of sim.map.markers) {
     // A sign that only repeats a district's name adds nothing here.
@@ -350,17 +379,13 @@ export function drawFullMap(g: CanvasRenderingContext2D, image: MapImage, sim: S
     diamond(g, m.x, m.y, 7 * scale, LOG);
     label(g, m.text, m.at[0], m.at[1], 11 * scale, '#ffd0a0');
   }
-  const target = me.dive?.target;
-  if (target) {
+  if (target && landing) {
     diamond(g, px(target.x), pz(target.z), 8 * scale, '#38e0c0');
-    const far = beyondGlide(sim, me, target);
-    label(g, far ? 'LANDING: OUT OF REACH' : 'LANDING', px(target.x), pz(target.z) + 17 * scale, 11 * scale, far ? '#ffc56b' : '#8ff6e2');
+    label(g, landing.text, landing.at[0], landing.at[1], 11 * scale, landing.color);
   }
 
   const { style } = panelSquad(sim, me);
-  const named: [left: number, top: number, right: number, bottom: number][] = [];
-  for (const a of sim.actors) {
-    if (a.squad !== me.squad || a.life === 'out') continue;
+  for (const a of squad) {
     const x = px(a.pos.x);
     const y = pz(a.pos.z);
     if (a.life === 'downed') {
@@ -369,15 +394,9 @@ export function drawFullMap(g: CanvasRenderingContext2D, image: MapImage, sim: S
       g.fillRect(x - s, y - s / 3, s * 2, (s * 2) / 3);
       g.fillRect(x - s / 3, y - s, (s * 2) / 3, s * 2);
     } else arrow(g, x, y, a.yaw, (a.id === me.id ? 10 : 8) * scale, a.id === me.id ? '#ffffff' : style.color);
-    if (a.id === me.id) continue;
-    // Squadmates standing together would print their names on top of one another: the next goes lower.
-    setFont(g, 12 * scale);
-    const half = g.measureText(a.name).width / 2;
-    let below = y + 16 * scale;
-    while (named.some(([left, top, right, bottom]) => x + half > left && x - half < right && below + 6 * scale > top && below - 6 * scale < bottom)) below += 13 * scale;
-    named.push([x - half, below - 6 * scale, x + half, below + 6 * scale]);
-    label(g, a.name, x, below, 12 * scale, a.life === 'downed' ? '#ff8b82' : '#8ff6e2');
   }
+  // After every arrow, so that none is drawn across a name.
+  for (const { a, at } of names) label(g, a.name, at[0], at[1], 12 * scale, a.life === 'downed' ? '#ff8b82' : '#8ff6e2');
 
   label(g, 'N', ox + 16 * scale, oy + 16 * scale, 16 * scale, '#f2ece0');
   if (cursor) {
@@ -385,8 +404,9 @@ export function drawFullMap(g: CanvasRenderingContext2D, image: MapImage, sim: S
     const y = pz(cursor.z);
     drawCursor(g, x, y, scale);
     const far = beyondGlide(sim, me, { x: cursor.x, y: 0, z: cursor.z });
-    const away = `${Math.round(Math.hypot(cursor.x - me.pos.x, cursor.z - me.pos.z))} m`;
-    label(g, far ? `${away}, out of reach` : away, x, y - 24 * scale, 12 * scale, far ? '#ffc56b' : '#f2ece0', true);
+    const metres = Math.round(Math.hypot(cursor.x - me.pos.x, cursor.z - me.pos.z));
+    // Over your own head there is nothing to measure, only more to read.
+    if (far || metres >= 5) label(g, far ? `${metres} m, out of reach` : `${metres} m`, x, y - 24 * scale, 12 * scale, far ? '#ffc56b' : '#f2ece0', true);
   }
 }
 

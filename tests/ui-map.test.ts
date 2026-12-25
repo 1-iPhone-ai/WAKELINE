@@ -85,3 +85,27 @@ test('squadmates standing together are both named, one above the other', () => {
   assert.ok(Math.abs(a.y - b.y) >= 12, `the names are ${Math.abs(a.y - b.y)} px apart`);
   assert.ok(Math.max(a.y, b.y) - 300 < 40, 'and stay by their arrows');
 });
+
+test('a squad dropping onto a district keeps its name, the landing mark and the mates apart', () => {
+  const sim = makeSim([
+    { squad: 0, human: true, pos: vec(10, 40, 10) },
+    { squad: 0, pos: vec(10.4, 40, 10.6) },
+    { squad: 0, pos: vec(9.6, 40, 10.6) },
+  ]);
+  sim.map.areas.push({ name: 'Sluice Nine', center: vec(10, 0, 10), radius: 16 } as (typeof sim.map.areas)[number]);
+  sim.actors[0]!.dive = { phase: 'fall', follow: false, target: vec(10, 0, 10) };
+  const texts: Text[] = [];
+  drawFullMap(recorder(texts), image, sim, sim.actors[0]!, 500, 500, 1, { x: 10, z: 10 });
+  const wanted = ['SLUICE NINE', 'LANDING', sim.actors[1]!.name, sim.actors[2]!.name];
+  const found = wanted.map((w) => texts.find((t) => t.text === w)!);
+  for (const [i, t] of found.entries()) assert.ok(t, `${wanted[i]} is written`);
+  assert.ok(!texts.some((t) => t.text === '0 m'), 'no distance to the spot underfoot');
+  // Every pair of words is clear of each other (6 px a letter, about 12 px tall).
+  for (const [i, a] of found.entries()) {
+    for (const b of found.slice(i + 1)) {
+      const apart = Math.abs(a.x - b.x) >= (a.text.length + b.text.length) * 3 || Math.abs(a.y - b.y) >= 11;
+      assert.ok(apart, `${a.text} at ${a.x},${a.y} runs into ${b.text} at ${b.x},${b.y}`);
+    }
+  }
+});
+

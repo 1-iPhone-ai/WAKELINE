@@ -15,7 +15,7 @@ import { bestConsumable } from '../sim/combat/weapons';
 import type { Sim } from '../sim/sim';
 import { inReviveReach } from '../sim/squad/interact';
 import type { Actor, Device } from '../sim/types';
-import { BEHAVIORS, provoked } from './behaviors';
+import { atOnceWithin, BEHAVIORS, outOfTime, provoked } from './behaviors';
 import type { Behavior, Ctx, Memory, Plan } from './behaviors';
 import {
   aimOff, aimPoint, bestSlot, chooseTarget, EFFECTIVE_RANGE, lookAngles, muzzleClear, newAim, newTrigger, pullTrigger,
@@ -39,6 +39,8 @@ import { useHands, useLook, useReach } from './trios/use';
 import type { Use } from './trios/use';
 
 const ALL_BEHAVIORS: readonly Behavior[] = [...TRIOS_BEHAVIORS, ...BEHAVIORS];
+/** A far-off enemy is in a follower's way within about 25 degrees of where it is headed. */
+const IN_THE_WAY = 0.9;
 
 /** The gun to have out when nothing is in sight: the first slot, unless the second is the real one. */
 function primarySlot(a: Actor): number {
@@ -246,6 +248,8 @@ export class Bot implements Member {
       },
       threats, eyes, zone: T.safeCircle(sim, 6), spend,
       stash: this.stash, stalled: this.steering.stalled, reachable: (p) => this.nav.reachable(me.pos, p),
+      chasing: this.plan?.chase ?? null,
+      goal: this.plan?.goal ?? null,
       walk: (p) => {
         const path = this.nav.findPath(me.pos, p);
         return path ? pathLength(me.pos, path) : Infinity;
@@ -284,11 +288,19 @@ export class Bot implements Member {
       // Confirm it is still in view this very tick: aim never follows anyone through cover.
       if (target && !this.senses.track(sim, me, target)) target = null;
       // Running out of the salt (or away from a frag) beats trading at range. While a wake is
-      // carrying us, while running to catch a rival's, or while breaking off a lost fight, only
-      // someone right on top of us is worth stopping for.
-      const hurried = (plan.goal === 'follow' && me.move.boost) || plan.goal === 'pursue' || plan.goal === 'disengage' ? 8
+      // carrying us, or while breaking off a lost fight, only someone right on top of us is worth
+      // stopping for; running to catch a rival's wake, see atOnceWithin.
+      const hurried = (plan.goal === 'follow' && me.move.boost) || plan.goal === 'disengage' ? 8
+        : plan.goal === 'pursue' && target ? atOnceWithin(sim, plan.chase, target.id)
         : plan.goal === 'zone' || plan.goal === 'evade' ? 18 : Infinity;
       if (target && plan.sprint && hdistance(me.pos, target.pos) > hurried) target = null;
+      // A squadmate is waiting at the end of a follow: the only far-off enemy it stops to shoot is
+      // one in the way there.
+      if (target && plan.goal === 'follow' && plan.dest && hdistance(me.pos, target.pos) > 8) {
+        const way = hdir(me.pos, plan.dest);
+        const aside = hdir(me.pos, target.pos);
+        if (way.x * aside.x + way.z * aside.z < IN_THE_WAY) target = null;
+      }
       // Trios: a long pot shot only starts a fight nobody asked for.
       if (target && sim.rules.id === 'trios' && hdistance(me.pos, target.pos) > 55 && !provoked(sim, me, allies)) target = null;
     }
@@ -566,11 +578,22 @@ export class Bot implements Member {
         cmd.actions.push({ type: 'ping', kind: 'auto' });
       }
     }
+    this.warnOfSalt(sim, me, squad, allies, cmd);
     if (me.shield === 0 && me.items.cell + me.items.pack === 0 && now - this.lastShieldCallAt > 25) {
       this.lastShieldCallAt = now;
       squad.callout(sim, cmd, 'Need shields');
     }
     this.reportReturn(sim, me, squad, cmd);
+  }
+
+  /** Trios: tell a player still outside the coming circle that the squad can wait for them no longer. */
+  private warnOfSalt(sim: Sim, me: Actor, squad: Squad, allies: Actor[], cmd: Command): void {
+    const z = sim.zone;
+    if (sim.rules.id !== 'trios' || !z || this.plan?.goal !== 'zone' || this.memory.urgent !== z.phase || squad.saltWarned === z.phase) return;
+    if (sim.time - squad.lastCalloutAt < 3.5) return;
+    if (!allies.some((a) => a.human && a.life === 'alive' && outOfTime({ sim, memory: this.memory }, a.pos))) return;
+    squad.saltWarned = z.phase;
+    squad.callout(sim, cmd, "Salt's coming, we have to move");
   }
 
   /** Tell a downed player who is coming for them and who is watching over it. */
@@ -632,7 +655,8 @@ export class Bot implements Member {
         if (theirs) return yes(`Covering ${where}, you get ${theirs}`);
         return yes(o.kind === 'door' ? 'On the door' : `Moving to ${where}`);
       case 'regroup':
-        return busy ? no('Reviving first') : yes('On my way');
+        if (busy) return no('Reviving first');
+        return outOfTime({ sim, memory: this.memory }, o.pos) ? no("Can't, salt's coming") : yes('On my way');
       case 'danger':
         return yes(`Watching ${where}`);
       case 'enemy': {

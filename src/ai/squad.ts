@@ -119,6 +119,8 @@ export class Squad {
   recovery: { log: number; bot: number } | null = null;
   /** Trios: the launch station a member is taking a log to; the leader heads there too. */
   errand: { pos: Vec3; until: number } | null = null;
+  /** Trios: the salt-front phase in which the player has been told the squad can wait no longer. */
+  saltWarned = -1;
 
   constructor(readonly id: number, readonly home: Vec3, private readonly rng: Rng) {}
 

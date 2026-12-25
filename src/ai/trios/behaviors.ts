@@ -75,8 +75,9 @@ function choose(c: Ctx): Pick | null {
     const w = want(me, seen.item);
     // What lies at the player's feet is theirs if they can use it.
     if (!w || (human && hdistance(human.pos, seen.pos) < 3.5 && want(human, seen.item))) continue;
-    // With only the dart, a gun comes first: anything else is taken only if it is right here.
-    if (unarmed && seen.item.type !== 'weapon' && hdistance(me.pos, seen.pos) > AT_HAND) continue;
+    // With only the dart, a gun comes first: anything else is taken only if it is right here (and, once
+    // set out for, a little further, so that a step round an obstacle does not call the errand off).
+    if (unarmed && seen.item.type !== 'weapon' && hdistance(me.pos, seen.pos) > (stash.chasing?.key === `i${id}` ? AT_HAND + 2.5 : AT_HAND)) continue;
     // A gun beside a squadmate who has none is left for them.
     if (!unarmed && seen.item.type === 'weapon' && empty.some((a) => hdistance(a.pos, seen.pos) < 8)) continue;
     consider(`i${id}`, w.value, seen.pos, `picking up ${itemName(seen.item)}`, { kind: 'item', id, pos: seen.pos, slot: w.slot, drop: w.drop });
@@ -124,9 +125,12 @@ const loot: Behavior = {
     if (!p) return 0;
     // A real gun a few steps away beats duelling with the pistol, or running from the duel (even one
     // already under way, which keeps its place against anything a little more pressing).
-    if (unarmed) return hdistance(c.me.pos, p.dest) < 15 && p.value >= 4 ? 600 : threatened(c) ? 420 : 500;
+    // Already on the way, a thing counts as close a little longer, so that a detour or a step back
+    // does not hand it to and fro.
+    const near = (d: number): boolean => hdistance(c.me.pos, p.dest) < (c.goal === 'loot' ? d + 6 : d);
+    if (unarmed) return near(15) && p.value >= 4 ? 600 : threatened(c) ? 420 : 500;
     if (p.value >= 3) return 260;
-    return hdistance(c.me.pos, p.dest) < 14 ? 230 : 130;
+    return near(14) ? 230 : 130;
   },
   plan(c) {
     const p = pick(c)!;
@@ -169,7 +173,8 @@ const retrieve: Behavior = {
   score(c) {
     const log = c.me.life === 'alive' ? assigned(c) : null;
     if (!log || outOfTime(c, log.pos)) return 0;
-    const hot = threatened(c, 20) || c.threats.some((t) => t.visible && hdistance(t.pos, log.pos) < 25);
+    // Someone seen by the log a moment ago is still there: losing sight of them for a step must not send it back in.
+    const hot = threatened(c, 20) || c.threats.some((t) => (t.visible || c.sim.time - t.seenAt < 3) && hdistance(t.pos, log.pos) < 25);
     // About to fade: worth a dash unless someone is right on top of us.
     if (hot && (log.expiresAt - c.sim.time > 15 || threatened(c, 8))) return 0;
     return c.sim.actor(log.actor)?.human ? 630 : 600;

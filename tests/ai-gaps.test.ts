@@ -9,10 +9,9 @@ import { Steering } from '../src/ai/steering';
 import { towSpot } from '../src/ai/tactics';
 import { DropPlanner } from '../src/ai/trios/drop';
 import { CLOUD } from '../src/config/tuning';
-import { clamp, clone, hdir, hdistance, pitchFromDir, sub, vec, wrapAngle, yawFromDir } from '../src/core/math';
+import { clone, hdir, hdistance, sub, vec, wrapAngle, yawFromDir } from '../src/core/math';
 import type { Vec3 } from '../src/core/math';
 import { Rng } from '../src/core/rng';
-import { DT } from '../src/config/game';
 import { buildBreakwaterMap } from '../src/maps/breakwater';
 import { testMap } from '../src/maps/testmap';
 import { towSight } from '../src/sim/abilities/preview';
@@ -21,18 +20,16 @@ import { chestPos, headPos } from '../src/sim/combat/hitbox';
 import { sightClear } from '../src/sim/combat/vision';
 import { Btn, emptyCommand } from '../src/sim/commands';
 import type { Command } from '../src/sim/commands';
-import { eyePos } from '../src/sim/actor';
 import { railDir, railLength } from '../src/sim/dive';
-import type { GameEvent } from '../src/sim/events';
 import { createSkirmishRules } from '../src/sim/modes/skirmish';
 import { testRules, TEST_LOADOUT } from '../src/sim/modes/test';
 import { createTriosRules } from '../src/sim/modes/trios';
-import { canStand } from '../src/sim/movement';
 import { Sim } from '../src/sim/sim';
 import type { Actor, Device } from '../src/sim/types';
 import { newZone } from '../src/sim/zone';
 import { MapBuilder } from '../src/world/map';
 import type { MapDef } from '../src/world/map';
+import { gunner, runDrill } from './drill-players';
 import { aimAt, hspeed, run, seconds } from './helpers';
 
 const at = (x: number, z: number, y = 0.01): Vec3 => vec(x, y, z);
@@ -176,112 +173,6 @@ test('a downed player is told who is coming and who is covering', () => {
   assert.notEqual(coming[0]!.actor, covering[0]!.actor);
 });
 
-/**
- * A plain human-like trigger finger: after a moment to react it turns, at a limited rate, onto the
- * nearest enemy it can see and fires. Before the rescue only somebody close is worth stopping for.
- * True while it has the command, which puts the route on hold.
- */
-function gunner(sim: Sim, me: Actor, seed: number): (cmd: Command, rescued: boolean, midJump: boolean) => boolean {
-  const rng = new Rng(seed * 7 + 3);
-  let seen = -1;
-  let since = 0;
-  let errY = 0;
-  let errP = 0;
-  let errAt = 0;
-  return (cmd, rescued, midJump) => {
-    const eye = eyePos(me);
-    let foe: Actor | null = null;
-    let near = Infinity;
-    for (const o of sim.actors) {
-      if (o.squad === me.squad || o.life !== 'alive') continue;
-      if (!sightClear(sim, eye, chestPos(o)) && !sightClear(sim, eye, headPos(o))) continue;
-      const d = hdistance(me.pos, o.pos);
-      if (d < near) [near, foe] = [d, o];
-    }
-    if (!foe) {
-      seen = -1;
-      return false;
-    }
-    if (foe.id !== seen) [seen, since] = [foe.id, sim.time];
-    if (sim.time - since <= 0.35 || (!rescued && (near >= 10 || midJump))) return false;
-    if (sim.time >= errAt) [errY, errP, errAt] = [rng.gaussian() * 0.025, rng.gaussian() * 0.015, sim.time + 0.2];
-    const to = sub(chestPos(foe), eye);
-    const yaw = yawFromDir(to) + errY;
-    cmd.dYaw = clamp(wrapAngle(yaw - (me.yaw + me.recoilYaw * 0.6)), -5 * DT, 5 * DT);
-    cmd.dPitch = clamp(pitchFromDir(to) + errP - (me.pitch + me.recoilPitch * 0.6), -5 * DT, 5 * DT);
-    if (me.holstered) cmd.held |= Btn.Slot1;
-    const gun = me.weapons[me.active];
-    if (gun && gun.ammo === 0 && !me.reload) cmd.held |= Btn.Reload;
-    if (Math.abs(wrapAngle(yaw - me.yaw)) < 0.04 && near < 40) cmd.held |= Btn.Ads;
-    if (Math.abs(wrapAngle(yaw - (me.yaw + me.recoilYaw + cmd.dYaw))) < 0.05) cmd.held |= Btn.Fire;
-    return true;
-  };
-}
-
-/**
- * The drill's intended route, run by a scripted player: holster, sprint off the ramp head, slide
- * under the pipe, jump the gap (leaving a wake), revive the ally at the winch and hold beside it.
- * Given a `gunner` it also fights whoever it sees. Stops when the drill is decided.
- */
-function runDrill(
-  sim: Sim, director: ReturnType<typeof createBotDirector>, limit: number, onEvent: (e: GameEvent) => void,
-  shoot?: ReturnType<typeof gunner>, onTick?: () => void,
-): void {
-  const [me, ally] = sim.actors as [Actor, Actor];
-  let phase = 0;
-  let slid = false;
-  let jumped = false;
-  const cmds = new Map<number, Command>();
-  for (let i = 0; i < seconds(limit) && !sim.rules.outcome?.(sim); i++) {
-    cmds.clear();
-    director.think(sim, cmds);
-    const cmd = emptyCommand();
-    const face = (p: Vec3): void => void (cmd.dYaw = wrapAngle(yawFromDir(sub(p, me.pos)) - me.yaw));
-    const head = vec(0, 2.4, 15);
-    const beside = vec(ally.pos.x, 0, ally.pos.z + 1.2);
-    if (me.life === 'downed') {
-      cmd.held = Btn.Ads;
-    } else if (shoot?.(cmd, phase === 5, phase === 2 && slid && me.pos.z > -10)) {
-      // Aiming: the route waits.
-    } else if (phase === 0) {
-      cmd.held = Btn.Holster;
-      phase = 1;
-    } else if (phase === 1) {
-      face(head);
-      cmd.moveY = 1;
-      if (hdistance(me.pos, head) < 0.6) phase = 2;
-    } else if (phase === 2) {
-      cmd.dYaw = wrapAngle(-me.yaw);
-      cmd.moveY = 1;
-      const slide: boolean = !slid && me.pos.z <= 3.5;
-      const jump: boolean = slid && !jumped && me.pos.z <= -2.6 && canStand(sim, me);
-      cmd.held = slid && !jumped ? Btn.Crouch : Btn.Sprint;
-      cmd.held |= (slide ? Btn.Crouch : 0) | (jump ? Btn.Jump : 0);
-      slid ||= slide;
-      jumped ||= jump;
-      if (me.pos.z <= -11) phase = 3;
-    } else if (phase === 3) {
-      face(beside);
-      cmd.moveY = 1;
-      if (hdistance(me.pos, beside) < 0.4) phase = 4;
-    } else if (phase === 4) {
-      face(ally.pos);
-      cmd.held = Btn.Interact;
-      if (ally.life !== 'downed') phase = 5;
-    } else {
-      const post = vec(1.5, 0, -14.5);
-      face(post);
-      if (hdistance(me.pos, post) > 0.8) cmd.moveY = 1;
-    }
-    cmd.pressed = cmd.held & ~me.heldButtons;
-    cmd.released = me.heldButtons & ~cmd.held;
-    if (me.life !== 'out') cmds.set(me.id, cmd);
-    sim.step(cmds);
-    for (const e of sim.events) onEvent(e);
-    onTick?.();
-  }
-}
-
 test('a player who shoots back in the drill usually lasts past the first rush, and often does not win', () => {
   // The start positions are all that sets how hard the drill is. Too near the winch and most players
   // are down before they have had a choice to make; too far and there is nothing to decide.
@@ -335,6 +226,68 @@ test('in the drill the covering bot takes the wake the player leaves toward the 
   assert.ok(followed.filter(Boolean).length >= 5, `followed in ${followed.map(Number).join('')}`);
   // Going there does not mean running blind: it still shoots until the wake has hold of it.
   assert.ok(coveringShots > 0, 'never fired on the way');
+});
+
+test('the covering bot lets the wake be once it is badly hurt or the salt presses', () => {
+  const map = buildBreakwaterMap();
+  for (const [trouble, instead] of [['none', 'follow'], ['hurt', 'survive'], ['salt', 'zone']] as const) {
+    const sim = new Sim(map, createSkirmishRules({
+      specialist: 'skiff', human: true, thirdParty: false, squads: 2, drill: true, round: 1, score: [],
+    }), 1);
+    const director = createBotDirector({ difficulty: 'normal', seed: 1 });
+    const cover = sim.actors[2]!;
+    const [watcher, ...others] = sim.actors.filter((a) => a.squad === 1);
+    for (const o of others) o.life = 'out';
+    watcher!.human = true;
+    watcher!.health = 1e6;
+    Object.assign(watcher!.pos, vec(-12, 3.21, -27.6));
+    Object.assign(watcher!.prevPos, watcher!.pos);
+    let since = -1;
+    let later = '';
+    runDrill(sim, director, 9, () => {}, undefined, () => {
+      const d = director.debug(cover.id)!;
+      if (since < 0 && d.role === 'rescue cover' && d.goal === 'follow') {
+        since = sim.time;
+        if (trouble === 'hurt') {
+          const amount = cover.health + cover.shield - 30;
+          sim.damage({ victim: cover.id, attacker: watcher!.id, amount, source: 'latch', part: 'body', pos: cover.pos, from: clone(watcher!.pos) });
+        }
+        // A circle far off that is about to close: no time left to go anywhere else.
+        if (trouble === 'salt') Object.assign(sim.zone!, { next: { x: 40, z: 30, r: 4 }, shrinkStart: sim.time + 1, shrinkEnd: sim.time + 30 });
+      } else if (since >= 0 && !later && sim.time - since >= 0.5) later = d.goal;
+    });
+    assert.ok(since >= 0, `${trouble}: the cover never took the wake`);
+    assert.equal(later, instead, trouble);
+  }
+});
+
+test('in the drill a rival follows your wake down too, and the covering bot still takes it', () => {
+  // The first fight of the specification: your cover follows the wake to the winch, and a rival
+  // follows too. Neither is scripted: each has to see the ribbon and choose to take it.
+  const map = buildBreakwaterMap();
+  const tries = 60;
+  let covered = 0;
+  let chased = 0;
+  for (let seed = 1; seed <= tries; seed++) {
+    const sim = new Sim(map, createSkirmishRules({
+      specialist: 'skiff', human: true, thirdParty: false, squads: 2, drill: true, round: 1, score: [],
+    }), seed);
+    let own = -1;
+    let cover = false;
+    let rival = false;
+    // The ribbon has faded within seven seconds of the start.
+    runDrill(sim, createBotDirector({ difficulty: 'normal', seed }), 8, (e) => {
+      if (e.t === 'wakeStart' && e.creator === 0 && own < 0) own = e.wake;
+      if (e.t !== 'wakeRide' || e.wake !== own) return;
+      if (e.rider === 2) cover = true;
+      if (sim.actors[e.rider]!.squad === 1) rival = true;
+    });
+    if (cover) covered++;
+    if (rival) chased++;
+  }
+  // Regular rather than certain: a rival in at least one run in five, the cover in three in four.
+  assert.ok(chased >= tries * 0.2, `a rival took the wake in ${chased} of ${tries}`);
+  assert.ok(covered >= tries * 0.75, `the covering bot took it in ${covered} of ${tries}`);
 });
 
 /** A downed bot, a standing bot beside the player, and somewhere off to the side to call them to. */

@@ -162,6 +162,44 @@ test('bots caught outside the coming circle are inside it before the front start
   }
 });
 
+test('the squad stays with a player outside the coming circle while there is time, and says so when it goes', () => {
+  const m = landedWithHuman();
+  const { sim, events } = m;
+  const human = sim.actors.find((a) => a.squad === 0 && a.human)!;
+  const mates = sim.actors.filter((a) => a.squad === 0 && !a.human);
+  const idle = (a: Actor) => a.squad !== 0 || a.human;
+  sim.actors.filter((a) => a.squad === 1).forEach((a, i) => place(a, 56 - i * 2, -56));
+  place(human, -42, -40);
+  mates.forEach((a, i) => place(a, -42 + i * 3, -36));
+  // Armed already, so that nothing to pick up draws anyone away.
+  for (const a of mates) {
+    a.weapons = [newWeapon('latch'), newWeapon('bristle')];
+    a.ammo = { light: 180, heavy: 0, shells: 0 };
+  }
+  // The first circle, far from where the squad stands, with plenty of time to reach it.
+  Object.assign(sim.zone!, {
+    current: { x: 0, z: 0, r: 85 }, from: { x: 0, z: 0, r: 85 }, next: { x: 30, z: 30, r: 15 }, phase: 1,
+    shrinkStart: sim.time + 80, shrinkEnd: sim.time + 140,
+  });
+  m.play(seconds(10), idle);
+  for (const a of mates) assert.ok(hdistance(a.pos, human.pos) < 12, `${a.name} stays (${hdistance(a.pos, human.pos).toFixed(0)} m off)`);
+
+  // No time left to wait: they go, the player is told why, and calling them back gets an honest answer.
+  Object.assign(sim.zone!, { shrinkStart: sim.time + 15, shrinkEnd: sim.time + 75 });
+  const from = events.length;
+  const heard = (text: string) => events.slice(from).some((e) => e.t === 'ack' && e.squad === 0 && e.text === text);
+  m.play(seconds(7), idle);
+  assert.ok(heard("Salt's coming, we have to move"));
+  for (const a of mates) assert.ok(hdistance(a.pos, human.pos) > 20, `${a.name} has set off`);
+
+  const call = emptyCommand();
+  call.actions.push({ type: 'ping', kind: 'regroup' });
+  sim.step(new Map([[human.id, call]]));
+  events.push(...sim.events);
+  m.play(seconds(2), idle);
+  assert.ok(heard("Can't, salt's coming"));
+});
+
 test('a bot shoved against a door jamb slides off it even while its goal keeps moving', () => {
   // Bounds as wide as a large map's, so the walking grid is as coarse as it is there.
   const b = new MapBuilder('ai-trios-doorway', 'Doorway fixture', { min: vec(-152, -10, -152), max: vec(152, 20, 152) }, -8);
@@ -471,6 +509,28 @@ test('a bot breaking off a fight carries it through instead of turning about at 
   assert.equal(m.bots.debug(bot.id)!.goal, 'disengage');
   const [changes] = changesOfMind(m, [bot], seconds(4.5), (a) => a.squad === 1);
   assert.equal(changes, 0, `changes of mind while getting away: ${changes}`);
+});
+
+test('a fight close by is not dropped because somebody too far off to bother with is in plain view', () => {
+  const m = landedBots(9);
+  const { sim } = m;
+  const bot = sim.actors.find((a) => a.squad === 0)!;
+  const [near, far] = sim.actors.filter((a) => a.squad === 1) as [Actor, Actor];
+  sim.actors.filter((a) => a.squad === 0 && a !== bot).forEach((a, i) => place(a, -50 + i * 2, -50));
+  sim.actors.filter((a) => a.squad === 1).forEach((a, i) => place(a, 56 - i * 2, -56));
+  place(bot, -30, 8);
+  place(near, -20, 8);
+  place(far, 30, 8);
+  bot.yaw = -Math.PI / 2;
+  bot.weapons = [newWeapon('latch'), null];
+  Object.assign(bot, { ammo: { light: 90, heavy: 0, shells: 0 }, lastHurtAt: -100 });
+  const still = (a: Actor) => a !== bot;
+  m.play(seconds(2), still, () => m.bots.debug(bot.id)!.goal === 'engage');
+  assert.equal(m.bots.debug(bot.id)!.goal, 'engage');
+  // The near one ducks behind the block; the far one, 60 m off, is still to be seen.
+  place(near, -25, 36);
+  m.play(seconds(0.7), still);
+  assert.equal(m.bots.debug(bot.id)!.goal, 'engage');
 });
 
 test('hiding from someone seen a moment ago is not called off as they pass out of sight', () => {

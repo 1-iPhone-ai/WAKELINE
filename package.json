@@ -13,6 +13,7 @@
     "test:watch": "node --import tsx --test --watch \"tests/**/*.test.ts\"",
     "smoke": "node scripts/smoke.mjs",
     "matches": "tsx scripts/seeded-matches.ts",
+    "drill": "tsx scripts/drill-figures.ts",
     "profile": "tsx scripts/profile.ts",
     "check": "npm run typecheck && npm run test && npm run build"
   },
