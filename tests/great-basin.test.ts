@@ -20,13 +20,14 @@ import { Sim } from '../src/sim/sim';
 import { Flag } from '../src/world/brush';
 import { CollisionWorld } from '../src/world/collision';
 import type { MapDef } from '../src/world/map';
+import { cpuMs } from './helpers';
 
 const basin = buildBasinMap();
 const map = buildGreatBasinMap();
 const world = new CollisionWorld(map.brushes);
-const bakeStart = performance.now();
+const bakeStart = cpuMs();
 const nav = buildNav(map);
-const bakeMs = performance.now() - bakeStart;
+const bakeMs = cpuMs() - bakeStart;
 
 const at = (p: Vec3) => `(${p.x.toFixed(1)}, ${p.y.toFixed(1)}, ${p.z.toFixed(1)})`;
 const flat = (a: Vec3, b: Vec3) => Math.hypot(a.x - b.x, a.z - b.z);
@@ -59,14 +60,17 @@ const digest = (value: unknown): string =>
     .update(JSON.stringify(value, (_, v: unknown) => (typeof v === 'number' ? Math.round(v * 1e6) / 1e6 : v)))
     .digest('hex');
 
-test('the 550 m basin builds exactly what it built before the wide map shared its builders', () => {
-  // Taken from the basin as committed at 0d7043d. Change these only with a deliberate change to that map.
+test('the 550 m basin builds exactly what is pinned here, apart from the wide map', () => {
+  // Pinned again when the basin's rim got the upright foot and sheer cliffs of the wide basin's,
+  // and when faces that flickered in one plane were parted (market hall walls, sluice footbridges,
+  // two pipe posts, a crane beam). Loot, crates and the rest of the places are as at 0d7043d.
+  // Change these only with a deliberate change to that map.
   const brushes = basin.brushes.map((b) => [b.id, b.mat, b.flags, b.tag ?? null, b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z, b.planes]);
-  assert.equal(basin.brushes.length, 2475);
-  assert.equal(digest(brushes), 'ac73c099e29b3d2e0cd5c6df75f6c5ba6bcceed2d0b164ae3ad69204b0790b14', 'brush list');
+  assert.equal(basin.brushes.length, 2479);
+  assert.equal(digest(brushes), 'ce76d664fa2bf53eefe2435b17f6fb073639244ec9e33909a298763a2c908dfc', 'brush list');
   const places = [basin.lootSpots, basin.crateSpots, basin.stations, basin.doors, basin.cables, basin.areas].map((list: readonly object[]) => list.map((x) => JSON.stringify(x)));
   assert.equal(digest(places), 'baee27d57d0932a9237132db9d8dde5f499d19db660f557ac39ecfea0aa83ced', 'loot, crates, stations, doors, cables and areas');
-  assert.equal(digest(basin.decor), '772c8d7c593964ba638718676c9add45fbc2b099e6dc38b04dff69cd7df2f6ef', 'decor');
+  assert.equal(digest(basin.decor), '3376fe1e0fa31ef713086e59944b6bed09114e55c17b497e9814349fa9246558', 'decor');
 });
 
 test('the six districts and the barge in the middle are the basin unchanged', () => {
@@ -335,7 +339,7 @@ test('the Trios stocking leaves guns, their ammunition, a shield, healing and cr
 });
 
 test('navigation bakes quickly enough to do at match start', () => {
-  // Measured at about 3 s on a development machine; the bound leaves room for a loaded one.
+  // Processor time, so a busy machine does not count: the bound is several times what the bake takes.
   assert.ok(bakeMs < 16_000, `bake took ${bakeMs.toFixed(0)} ms`);
   assert.ok(nav.nodeCount > 500_000);
 });

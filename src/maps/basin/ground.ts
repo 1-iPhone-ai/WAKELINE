@@ -11,6 +11,9 @@ import type { Pit } from './kit';
 export const HALF = 275;
 /** Inner foot of the rim cliffs. */
 export const RIM = 262;
+/** How high the cliffs rise at the edge, and the upright foot they stand on. */
+const CLIFF = 16;
+const CLIFF_FOOT = 1.5;
 const BOTTOM = -4;
 
 /** A region of floor in another material (earlier entries win). */
@@ -75,19 +78,16 @@ function floor(b: MapBuilder, pits: readonly Pit[], patches: readonly Patch[], h
 }
 
 /**
- * Salt cliffs round the edge, rising from `foot` to `top` at `half`. The basin's own, at 45
- * degrees, can still be walked up. Given a `wall`, the cliffs stand on an upright foot of that
- * height (too high to step up, so walking into them stops you on the floor) and must rise more
- * than they run above it, too sheer to climb. The east and west faces then run the full side:
- * each corner is a gully that slides back down, with no end face to be caught against.
+ * Salt cliffs round the edge, rising from `foot` to `top` at `half`. They stand on an upright
+ * foot of height `wall` (too high to step up, so walking into them stops you on the floor) and
+ * must rise more than they run above it, too sheer to climb. The east and west faces run the
+ * full side: each corner is a gully that slides back down, with no end face to be caught against.
  */
 function rim(b: MapBuilder, half: number, foot: number, top: number, wall: number): void {
-  const side = wall > 0 ? half : foot;
   b.ramp(-half, wall, -half, half, top, -foot, 'z-', 'ceramic', SLICK);
   b.ramp(-half, wall, foot, half, top, half, 'z+', 'ceramic', SLICK);
-  b.ramp(-half, wall, -side, -foot, top, side, 'x-', 'salt', SLICK);
-  b.ramp(foot, wall, -side, half, top, side, 'x+', 'salt', SLICK);
-  if (wall <= 0) return;
+  b.ramp(-half, wall, -half, -foot, top, half, 'x-', 'salt', SLICK);
+  b.ramp(foot, wall, -half, half, top, half, 'x+', 'salt', SLICK);
   b.box(-half, 0, -half, half, wall, -foot, 'ceramic', SLICK);
   b.box(-half, 0, foot, half, wall, half, 'ceramic', SLICK);
   b.box(-half, 0, -foot, -foot, wall, foot, 'salt', SLICK);
@@ -95,7 +95,7 @@ function rim(b: MapBuilder, half: number, foot: number, top: number, wall: numbe
 }
 
 /** A wider basin passes its own half-side, the inner foot of its cliffs and how they rise. */
-export function ground(b: MapBuilder, pits: readonly Pit[], patches: readonly Patch[], half = HALF, foot = RIM, top = 13, wall = 0): void {
+export function ground(b: MapBuilder, pits: readonly Pit[], patches: readonly Patch[], half = HALF, foot = RIM, top = CLIFF, wall = CLIFF_FOOT): void {
   floor(b, pits, patches, half);
   rim(b, half, foot, top, wall);
 }

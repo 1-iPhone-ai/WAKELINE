@@ -11,7 +11,7 @@ import { clock, h, setClass, setText } from '../dom';
 import { codeLabel, fillKeycap, isPad, keycap } from '../glyphs';
 import { fitMap, MapImageCache } from '../mapdraw';
 import type { MapFit, MapImage } from '../mapdraw';
-import { panelSquad, signalledCalls, squadLogs, squadsAlive, zoneLine, zoneStatus } from '../match-info';
+import { beyondGlide, glideArea, panelSquad, signalledCalls, squadLogs, squadsAlive, zoneLine, zoneStatus } from '../match-info';
 import { button } from '../widgets';
 import type { ScreenView, UiContext } from './types';
 
@@ -20,8 +20,9 @@ const STATION = '#ffb83d';
 const LOG = '#ff8a2a';
 /** A full stick push crosses the map in about this many seconds. */
 const CURSOR_CROSSING = 2.4;
-/** Meters per arrow or D-pad press. */
+/** Meters per arrow or D-pad press on a map this wide or narrower; wider maps step further. */
 const CURSOR_STEP = 8;
+const STEP_SPAN = 550;
 const STEPS: Partial<Record<UiIntent, [number, number]>> = { navUp: [0, -1], navDown: [0, 1], navLeft: [-1, 0], navRight: [1, 0] };
 
 interface Point {
@@ -98,6 +99,27 @@ function arrow(g: CanvasRenderingContext2D, x: number, y: number, yaw: number, s
   g.stroke();
   g.fill();
   g.restore();
+}
+
+/** The edge of the ground a drop can still be steered to: a circle, or one drawn out along the rail. */
+function drawGlide(g: CanvasRenderingContext2D, fit: MapFit, sim: Sim, me: Actor, scale: number): void {
+  const area = glideArea(sim, me);
+  if (!area) return;
+  const ax = fit.px(area.from.x);
+  const ay = fit.pz(area.from.z);
+  const bx = fit.px(area.to.x);
+  const by = fit.pz(area.to.z);
+  const r = area.radius * fit.k;
+  const angle = Math.atan2(by - ay, bx - ax);
+  g.beginPath();
+  g.arc(bx, by, r, angle - Math.PI / 2, angle + Math.PI / 2);
+  g.arc(ax, ay, r, angle + Math.PI / 2, angle + (Math.PI * 3) / 2);
+  g.closePath();
+  g.setLineDash([3 * scale, 5 * scale]);
+  g.strokeStyle = 'rgba(56,224,192,.85)';
+  g.lineWidth = 2 * scale;
+  g.stroke();
+  g.setLineDash([]);
 }
 
 /** The moving drop line, with chevrons pointing the way it travels. */
@@ -249,6 +271,7 @@ export function drawFullMap(g: CanvasRenderingContext2D, image: MapImage, sim: S
     }
   }
 
+  drawGlide(g, fit, sim, me, scale);
   drawRail(g, fit, sim, scale);
   const calling = new Set(signalledCalls(sim, me).map((c) => c.station!.id));
   const logs = squadLogs(sim, me.squad);
@@ -330,10 +353,12 @@ export function drawFullMap(g: CanvasRenderingContext2D, image: MapImage, sim: S
   const target = me.dive?.target;
   if (target) {
     diamond(g, px(target.x), pz(target.z), 8 * scale, '#38e0c0');
-    label(g, 'LANDING', px(target.x), pz(target.z) + 17 * scale, 11 * scale, '#8ff6e2');
+    const far = beyondGlide(sim, me, target);
+    label(g, far ? 'LANDING: OUT OF REACH' : 'LANDING', px(target.x), pz(target.z) + 17 * scale, 11 * scale, far ? '#ffc56b' : '#8ff6e2');
   }
 
   const { style } = panelSquad(sim, me);
+  const named: [left: number, top: number, right: number, bottom: number][] = [];
   for (const a of sim.actors) {
     if (a.squad !== me.squad || a.life === 'out') continue;
     const x = px(a.pos.x);
@@ -344,7 +369,14 @@ export function drawFullMap(g: CanvasRenderingContext2D, image: MapImage, sim: S
       g.fillRect(x - s, y - s / 3, s * 2, (s * 2) / 3);
       g.fillRect(x - s / 3, y - s, (s * 2) / 3, s * 2);
     } else arrow(g, x, y, a.yaw, (a.id === me.id ? 10 : 8) * scale, a.id === me.id ? '#ffffff' : style.color);
-    if (a.id !== me.id) label(g, a.name, x, y + 16 * scale, 12 * scale, a.life === 'downed' ? '#ff8b82' : '#8ff6e2');
+    if (a.id === me.id) continue;
+    // Squadmates standing together would print their names on top of one another: the next goes lower.
+    setFont(g, 12 * scale);
+    const half = g.measureText(a.name).width / 2;
+    let below = y + 16 * scale;
+    while (named.some(([left, top, right, bottom]) => x + half > left && x - half < right && below + 6 * scale > top && below - 6 * scale < bottom)) below += 13 * scale;
+    named.push([x - half, below - 6 * scale, x + half, below + 6 * scale]);
+    label(g, a.name, x, below, 12 * scale, a.life === 'downed' ? '#ff8b82' : '#8ff6e2');
   }
 
   label(g, 'N', ox + 16 * scale, oy + 16 * scale, 16 * scale, '#f2ece0');
@@ -352,7 +384,9 @@ export function drawFullMap(g: CanvasRenderingContext2D, image: MapImage, sim: S
     const x = px(cursor.x);
     const y = pz(cursor.z);
     drawCursor(g, x, y, scale);
-    label(g, `${Math.round(Math.hypot(cursor.x - me.pos.x, cursor.z - me.pos.z))} m`, x, y - 24 * scale, 12 * scale, '#f2ece0', true);
+    const far = beyondGlide(sim, me, { x: cursor.x, y: 0, z: cursor.z });
+    const away = `${Math.round(Math.hypot(cursor.x - me.pos.x, cursor.z - me.pos.z))} m`;
+    label(g, far ? `${away}, out of reach` : away, x, y - 24 * scale, 12 * scale, far ? '#ffc56b' : '#f2ece0', true);
   }
 }
 
@@ -368,6 +402,7 @@ export function mapScreen(ctx: UiContext): ScreenView {
   warning.setAttribute('role', 'alert');
   const key = (cls: string, text: string) => h('span', cls, text);
   const railKey = key('wl-legend-rail', 'Launch rail');
+  const glideKey = key('wl-legend-glide', 'Glide reach');
   const stationKey = key('wl-legend-station', 'Station');
   const logKey = key('wl-legend-log', 'Flight log');
   const legend = h(
@@ -378,6 +413,7 @@ export function mapScreen(ctx: UiContext): ScreenView {
     key('wl-legend-zone', 'Safe circle'),
     key('wl-legend-next', 'Next circle'),
     railKey,
+    glideKey,
     stationKey,
     logKey,
   );
@@ -487,6 +523,7 @@ export function mapScreen(ctx: UiContext): ScreenView {
     const settings = ctx.deps.store.settings;
     setClass(legend, 'wl-no-zone', !zone);
     setClass(railKey, 'wl-off', !sim.rail);
+    setClass(glideKey, 'wl-off', !me.dive);
     setClass(stationKey, 'wl-off', !sim.map.stations.length);
     setClass(logKey, 'wl-off', !sim.logs.some((l) => l.squad === me.squad));
     const image = images.get(sim.map, 8, settings.access.highContrast);
@@ -535,9 +572,12 @@ export function mapScreen(ctx: UiContext): ScreenView {
       }
       const step = STEPS[i];
       if (!step) return false;
+      // As many presses to cross the wide basin as the basin.
+      const { min, max } = d.sim.map.bounds;
+      const reach = CURSOR_STEP * Math.max(1, (max.x - min.x) / STEP_SPAN);
       // A pushed stick already moves the cursor smoothly; its navigation repeats are dropped.
       const stick = ctx.deps.input.menuStick();
-      if (Math.hypot(stick.x, stick.y) < 0.3) cursor = inside(d.sim, at.x + step[0] * CURSOR_STEP, at.z + step[1] * CURSOR_STEP);
+      if (Math.hypot(stick.x, stick.y) < 0.3) cursor = inside(d.sim, at.x + step[0] * reach, at.z + step[1] * reach);
       lastDraw = 0;
       return true;
     },

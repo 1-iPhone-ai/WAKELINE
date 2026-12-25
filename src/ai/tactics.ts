@@ -82,11 +82,14 @@ export function walkable(sim: Sim, a: Vec3, b: Vec3): boolean {
   return Math.abs(y - b.y) < 0.8;
 }
 
-/** The circle to be inside: the next one once the front is about to move. */
+/**
+ * The circle to be inside: the next one once the front is about to move. The last one closes to a
+ * point, which nobody can be inside, so then it stays the circle as it now stands.
+ */
 export function safeCircle(sim: Sim, lookahead: number): Circle | null {
   const z = sim.zone;
   if (!z || !z.active) return null;
-  return z.shrinkStart !== Infinity && sim.time > z.shrinkStart - lookahead ? z.next : z.current;
+  return z.shrinkStart !== Infinity && sim.time > z.shrinkStart - lookahead && z.next.r > 1 ? z.next : z.current;
 }
 
 export const outside = (c: Circle | null, p: Vec3, margin: number): boolean =>

@@ -2,8 +2,9 @@
 import { squadStyle } from '../config/teams';
 import type { SquadStyle } from '../config/teams';
 import { TRIOS } from '../config/tuning';
-import { hdistance } from '../core/math';
+import { closestSegmentT, hdistance, lerp, vec } from '../core/math';
 import type { Vec3 } from '../core/math';
+import { glideReach } from '../sim/dive';
 import type { Sim } from '../sim/sim';
 import { squadPlace } from '../sim/squad/resolve';
 import type { Actor, FlightLog, Zone } from '../sim/types';
@@ -44,6 +45,20 @@ export function squadsAlive(sim: Sim): number {
 /** Where a squad stands, out of how many. */
 export function placement(sim: Sim, squad: number): { place: number; of: number } {
   return { place: squadPlace(sim, squad), of: new Set(sim.actors.map((a) => a.squad)).size };
+}
+
+/**
+ * A squad's colour, pattern and name. There are eight enemy names, so in a match of ten squads or
+ * more they come round again; the next squad to wear one is told apart by a number ("Amber 2").
+ */
+export function namedSquad(squad: number, viewerSquad: number): SquadStyle {
+  const style = squadStyle(squad, viewerSquad);
+  if (squad === viewerSquad) return style;
+  let turn = 1;
+  for (let other = 0; other < squad; other++) {
+    if (other !== viewerSquad && squadStyle(other, viewerSquad).name === style.name) turn++;
+  }
+  return turn > 1 ? { ...style, name: `${style.name} ${turn}` } : style;
 }
 
 /** How long (s) a watched player who has just fallen stays on screen before the view moves on. */
@@ -91,12 +106,15 @@ export function botViewTarget(sim: Sim, current: number | null, delta: number): 
   return null;
 }
 
-/** The developer view stays on its bot, moving on a moment after that bot is out. */
+/**
+ * The developer view stays on its bot, moving on a moment after that bot is out. It goes to another
+ * bot, round to the first after the last: your own eyes only come back when none is left to watch.
+ */
 export function followBot(sim: Sim, current: number | null): number | null {
   if (current === null) return null;
   const a = sim.actor(current);
   if (a && (a.life !== 'out' || sim.time - (a.outAt ?? -Infinity) < SPECTATE_LINGER)) return current;
-  return botViewTarget(sim, current, 1);
+  return botViewTarget(sim, current, 1) ?? botViewTarget(sim, null, 1);
 }
 
 /**
@@ -105,7 +123,7 @@ export function followBot(sim: Sim, current: number | null): number | null {
  */
 export function panelSquad(sim: Sim, watched: Actor): { mine: boolean; style: SquadStyle } {
   const home = sim.actors.find((a) => a.human)?.squad ?? watched.squad;
-  return { mine: watched.squad === home, style: squadStyle(watched.squad, home) };
+  return { mine: watched.squad === home, style: namedSquad(watched.squad, home) };
 }
 
 // ---------------------------------------------------------------- flight logs and stations
@@ -235,8 +253,38 @@ export interface DropStatus {
   altitude: number;
   /** Horizontal distance to the landing mark, or null without one. */
   toMark: number | null;
+  /** The mark is further off than a level glide can still carry. */
+  outOfReach: boolean;
   /** Seconds before the launch rail runs out (on the rail only). */
   railLeft: number | null;
+}
+
+/** Where a drop can still be steered to: within `radius` of the stretch from `from` to `to`. */
+export interface GlideArea {
+  from: Vec3;
+  to: Vec3;
+  radius: number;
+}
+
+/**
+ * The ground at height `floor` that a diver can still reach: on the rail, from any point left of it
+ * to jump from; in the air, from where they are. Null for anyone not dropping.
+ */
+export function glideArea(sim: Sim, a: Actor, floor = 0): GlideArea | null {
+  const dive = a.dive;
+  if (!dive) return null;
+  const end = dive.phase === 'rail' && sim.rail ? sim.rail.b : a.pos;
+  return { from: vec(a.pos.x, floor, a.pos.z), to: vec(end.x, floor, end.z), radius: glideReach(a.pos.y - floor, -a.vel.y) };
+}
+
+/** Slack allowed before a place is called out of reach: the estimate is for open, level ground. */
+const REACH_SLACK = 4;
+
+export function beyondGlide(sim: Sim, a: Actor, p: Vec3): boolean {
+  const area = glideArea(sim, a, p.y);
+  if (!area) return false;
+  const nearest = lerp(area.from, area.to, closestSegmentT(area.from, area.to, p));
+  return hdistance(nearest, p) > area.radius + REACH_SLACK;
 }
 
 export function dropStatus(sim: Sim, a: Actor): DropStatus | null {
@@ -255,6 +303,7 @@ export function dropStatus(sim: Sim, a: Actor): DropStatus | null {
     returning: a.returned,
     altitude: Math.max(0, a.pos.y - (ground?.y ?? 0)),
     toMark: dive.target ? hdistance(a.pos, dive.target) : null,
+    outOfReach: !!dive.target && beyondGlide(sim, a, dive.target),
     railLeft,
   };
 }

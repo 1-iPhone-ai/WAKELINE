@@ -3,6 +3,7 @@ import { defaultSettings } from '../../config/settings';
 import type { ControlSettings, GameplaySettings, VideoSettings } from '../../config/settings';
 import { SPECIALIST_IDS, SPECIALISTS } from '../../config/specialists';
 import type { SpecialistId } from '../../config/specialists';
+import { sizeLabel, WIDE_FROM_SQUADS } from '../../maps/trios-maps';
 import type { UiIntent } from '../../app/contracts';
 import { h, setText } from '../dom';
 import { kitList } from '../kit';
@@ -176,12 +177,12 @@ export function settingsScreen(ctx: UiContext): ScreenView {
 
     const squadOptions = (): [number, string][] => {
       const list = SQUAD_CHOICES.includes(g().squads) ? SQUAD_CHOICES : [...SQUAD_CHOICES, g().squads].sort((x, y) => x - y);
-      return list.map((n) => [n, `${n} squads · ${n * 3} players${n > 6 ? ' (experimental)' : ''}`]);
+      return list.map((n) => [n, sizeLabel(n)]);
     };
     addRow('Trios size', choice<number>(ctx.nav, 'Trios size', () => squadOptions().map(([value, label]) => ({ value, label })), () => g().squads, (v) => {
       g().squads = v;
       apply();
-    }));
+    }), `The Wide Basin is 800 m across, for ${WIDE_FROM_SQUADS} squads and more. Smaller sizes play the 550 m Basin.`);
 
     const seedInput = h('input', 'wl-seed');
     seedInput.type = 'number';

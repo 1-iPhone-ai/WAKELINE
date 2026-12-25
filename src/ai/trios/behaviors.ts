@@ -7,7 +7,7 @@ import { hdir, hdistance, vec } from '../../core/math';
 import { itemName } from '../../sim/items/inventory';
 import type { Actor, FlightLog } from '../../sim/types';
 import type { Station } from '../../world/map';
-import { anchor, plan } from '../behaviors';
+import { anchor, outOfTime, plan } from '../behaviors';
 import type { Behavior, Ctx } from '../behaviors';
 import * as T from '../tactics';
 import { armed, want } from './gear';
@@ -32,6 +32,8 @@ interface Pick {
 }
 
 const picks = new WeakMap<Ctx, Pick | null>();
+/** Close enough to be scooped up in passing. */
+const AT_HAND = 3;
 
 /** The most worthwhile thing to go for: value against distance, one member per thing. */
 function pick(c: Ctx): Pick | null {
@@ -52,8 +54,11 @@ function choose(c: Ctx): Pick | null {
   let score = 0;
   // A circle has been marked: nothing far outside it is worth a trip that the salt will cut short.
   const next = sim.zone && sim.zone.shrinkStart !== Infinity ? sim.zone.next : null;
+  // Set off for it already: only what lies inside will do, or the two errands undo one another.
+  // (The last circle has no inside, so there the margin stays.)
+  const beyond = next && next.r > 1 && c.memory.rotating === sim.zone!.phase ? 2 : -20;
   const open = (key: string, pos: Vec3): boolean =>
-    hdistance(pos, lead.pos) <= leash && !T.outside(c.zone, pos, 0) && !T.outside(next, pos, -20) && !stash.avoided(key, sim.time)
+    hdistance(pos, lead.pos) <= leash && !T.outside(c.zone, pos, 0) && !T.outside(next, pos, beyond) && !stash.avoided(key, sim.time)
     && !squad.claimed(key, me.id, sim.time);
   const consider = (key: string, value: number, pos: Vec3, what: string, use: Use | null): void => {
     const d = hdistance(me.pos, pos) + Math.abs(pos.y - me.pos.y) * 3;
@@ -70,6 +75,8 @@ function choose(c: Ctx): Pick | null {
     const w = want(me, seen.item);
     // What lies at the player's feet is theirs if they can use it.
     if (!w || (human && hdistance(human.pos, seen.pos) < 3.5 && want(human, seen.item))) continue;
+    // With only the dart, a gun comes first: anything else is taken only if it is right here.
+    if (unarmed && seen.item.type !== 'weapon' && hdistance(me.pos, seen.pos) > AT_HAND) continue;
     // A gun beside a squadmate who has none is left for them.
     if (!unarmed && seen.item.type === 'weapon' && empty.some((a) => hdistance(a.pos, seen.pos) < 8)) continue;
     consider(`i${id}`, w.value, seen.pos, `picking up ${itemName(seen.item)}`, { kind: 'item', id, pos: seen.pos, slot: w.slot, drop: w.drop });
@@ -115,8 +122,9 @@ const loot: Behavior = {
     if (!unarmed && threatened(c)) return 0;
     const p = pick(c);
     if (!p) return 0;
-    // A real gun a few steps away beats duelling with the pistol.
-    if (unarmed) return hdistance(c.me.pos, p.dest) < 15 && p.value >= 4 ? 520 : threatened(c) ? 420 : 500;
+    // A real gun a few steps away beats duelling with the pistol, or running from the duel (even one
+    // already under way, which keeps its place against anything a little more pressing).
+    if (unarmed) return hdistance(c.me.pos, p.dest) < 15 && p.value >= 4 ? 600 : threatened(c) ? 420 : 500;
     if (p.value >= 3) return 260;
     return hdistance(c.me.pos, p.dest) < 14 ? 230 : 130;
   },
@@ -160,7 +168,7 @@ const retrieve: Behavior = {
   goal: 'retrieve',
   score(c) {
     const log = c.me.life === 'alive' ? assigned(c) : null;
-    if (!log) return 0;
+    if (!log || outOfTime(c, log.pos)) return 0;
     const hot = threatened(c, 20) || c.threats.some((t) => t.visible && hdistance(t.pos, log.pos) < 25);
     // About to fade: worth a dash unless someone is right on top of us.
     if (hot && (log.expiresAt - c.sim.time > 15 || threatened(c, 8))) return 0;
@@ -195,6 +203,8 @@ const deliver: Behavior = {
     const channeling = c.me.interaction?.kind === 'station';
     if (threatened(c)) return channeling ? 0 : 350;
     if (channeling) return 850;
+    const s = destination(c);
+    if (s && outOfTime(c, s.pos)) return 0;
     return c.squad.order && c.squad.order.until > c.sim.time ? 540 : 590;
   },
   plan(c) {

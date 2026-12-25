@@ -3,12 +3,19 @@ import type { ModeId } from '../../app/contracts';
 import { GAME_TITLE } from '../../config/game';
 import { SPECIALIST_IDS, SPECIALISTS } from '../../config/specialists';
 import type { SpecialistId } from '../../config/specialists';
+import { basinPhrase, experimentalSize, squadCount } from '../../maps/trios-maps';
 import { h } from '../dom';
 import { specialistIcon, wakeRibbon } from '../icons';
 import { kitList } from '../kit';
 import { button, choice } from '../widgets';
 import { hintBar } from './common';
 import type { ScreenView, UiContext } from './types';
+
+/** The Trios line under its menu button: the size set, the basin it plays on and whether it is tested. */
+export function triosBlurb(squads: number): string {
+  const size = `${squadCount(squads)} squads of three on ${basinPhrase(squads)}`;
+  return `${size}. ${experimentalSize(squads) ? 'Experimental size.' : 'Last squad standing.'}`;
+}
 
 export const MODE_INFO: Record<ModeId, { name: string; blurb: string }> = {
   range: { name: 'Range', blurb: 'Learn the moves, try every gun, reset in one press.' },
@@ -50,8 +57,7 @@ export function titleScreen(ctx: UiContext): ScreenView {
   let first: HTMLElement | null = null;
   let lastSub: HTMLElement | null = null;
   let triosSub: HTMLElement | null = null;
-  const blurb = (mode: ModeId) =>
-    mode === 'trios' ? `${game().squads} squads of three on the salt basin. Last squad standing.` : MODE_INFO[mode].blurb;
+  const blurb = (mode: ModeId) => (mode === 'trios' ? triosBlurb(game().squads) : MODE_INFO[mode].blurb);
   const continueSub = () => (last ? `${MODE_INFO[last].name} · ${SPECIALISTS[game().specialist].name}` : '');
   if (last) {
     lastSub = h('span', 'wl-btn-sub', continueSub());

@@ -1,12 +1,15 @@
 /** The DOM-free parts of the Trios interface. */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { MOVE, TRIOS } from '../src/config/tuning';
 import { vec } from '../src/core/math';
 import { newWeapon } from '../src/sim/actor';
+import { fallStep, glideReach } from '../src/sim/dive';
 import type { Item } from '../src/sim/types';
 import { newZone } from '../src/sim/zone';
 import { compareItem } from '../src/ui/compare';
 import { fitMap } from '../src/ui/mapdraw';
+import { MapBuilder } from '../src/world/map';
 import {
   dropStatus, followTarget, objectives, placement, returnStatus, SPECTATE_LINGER, spectateTarget, zoneStatus,
 } from '../src/ui/match-info';
@@ -134,6 +137,34 @@ test('markers point at dropped logs, the station while carrying, and the landing
   me.pos.y = 30;
   const drop = dropStatus(sim, me)!;
   assert.ok(Math.abs(drop.altitude - 30) < 0.1 && drop.toMark! > 0 && drop.railLeft === null);
+});
+
+test('a landing mark is called out of reach when no glide can get there any more', () => {
+  const b = new MapBuilder('flat', 'Flat', { min: vec(-400, -5, -400), max: vec(400, 200, 400) });
+  b.box(-400, -1, -400, 400, 0, 400, 'salt');
+  const sim = makeSim([{ pos: vec(-300, 0.01, 0) }], {}, undefined, b.build());
+  const me = sim.actors[0]!;
+  // A level glide, flown: the estimate is what it carries.
+  const height = TRIOS.rail.height - MOVE.cableHang;
+  me.pos = vec(-300, height, 0);
+  me.vel = vec(TRIOS.dive.speed, 0, 0);
+  me.dive = { phase: 'fall', follow: false, target: null };
+  for (let i = 0; i < 2000 && me.dive; i++) fallStep(sim, me, { x: TRIOS.dive.speed, z: 0, steep: 0 });
+  assert.equal(me.dive, null, 'landed');
+  const carried = me.pos.x + 300;
+  assert.ok(Math.abs(glideReach(height) - carried) < 3, `estimated ${glideReach(height).toFixed(1)} m, carried ${carried.toFixed(1)} m`);
+
+  const marked = (phase: 'rail' | 'fall', x: number, z: number): boolean => {
+    me.pos = vec(-300, height, 0);
+    me.dive = { phase, follow: false, target: vec(x, 0, z) };
+    return dropStatus(sim, me)!.outOfReach;
+  };
+  assert.equal(marked('fall', -300 + carried - 10, 0), false);
+  assert.equal(marked('fall', -300 + carried + 10, 0), true);
+  // Still on the rail, anywhere near what is left of it can be had by jumping later.
+  sim.rail = { a: vec(-350, TRIOS.rail.height, 0), b: vec(350, TRIOS.rail.height, 0), speed: TRIOS.rail.speed, startTime: 0 };
+  assert.equal(marked('rail', 300, 200), false);
+  assert.equal(marked('rail', 0, carried + 20), true);
 });
 
 test('map clicks turn back into the world position under the pointer', () => {

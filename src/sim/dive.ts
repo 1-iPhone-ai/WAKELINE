@@ -90,6 +90,19 @@ export function riderSpot(r: LaunchRail, time: number, index: number): Vec3 {
 
 // ---------------------------------------------------------------- the dive
 
+/**
+ * About how far a level glide carries from `height` above the ground, for a diver already sinking at
+ * `sinking`: the fall gathers speed, is steady until the flare, then slows toward the touch-down
+ * speed all the way down (see `fallStep`).
+ */
+export function glideReach(height: number, sinking = 0): number {
+  const D = TRIOS.dive;
+  const slowing = (D.fall - D.flareFall) / D.flareHeight;
+  const flared = Math.log(1 + (slowing * clamp(height, 0, D.flareHeight)) / D.flareFall) / slowing;
+  const gathering = height > D.flareHeight ? (D.fall - clamp(sinking, 0, D.fall)) ** 2 / (2 * MOVE.gravity * D.fall) : 0;
+  return D.speed * (flared + Math.max(0, height - D.flareHeight) / D.fall + gathering);
+}
+
 export interface Steer {
   /** Wanted horizontal velocity. */
   x: number;

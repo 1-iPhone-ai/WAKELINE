@@ -8,12 +8,13 @@
  *
  * The encounter: a Trios match of `size / 3` squads, everyone already on the ground, armed and in
  * one patch of open ground south of the wreck. Health and ammunition are refilled every step, so
- * the number of contestants holds for the whole window. Headless Chromium draws in software: its
- * frame times compare the sizes and say nothing about frame rate on a real GPU.
+ * the number of contestants holds for the whole window. Each size plays on the map the game would
+ * give it (the wide basin from 27 contestants up; its middle is the basin's), and the tables say
+ * which. Headless Chromium draws in software: its frame times compare the sizes and say nothing
+ * about frame rate on a real GPU.
  */
 import { cpus } from 'node:os';
 import { buildNav } from '../src/ai/nav';
-import { MODE_DEFS } from '../src/app/modes';
 import { Session } from '../src/app/session';
 import { DT } from '../src/config/game';
 import { vec } from '../src/core/math';
@@ -44,11 +45,20 @@ const quality = args.get('quality') ?? 'medium';
 const CENTRE = vec(0, 0, 44);
 const SPACING = 2.4;
 
-const session = (size: number): Session =>
-  new Session({
+/** Seconds the first navigation bake of each map took. */
+const bakes = new Map<string, number>();
+
+/** A match of this size on its own map, with the navigation baked before anything is timed. */
+function session(size: number): Session {
+  const s = new Session({
     mode: 'trios', seed, specialist: 'skiff', difficulty: 'normal', wakes: true, thirdParty: false,
     squads: Math.round(size / 3), human: false,
   });
+  const start = performance.now();
+  buildNav(s.sim.map);
+  if (!bakes.has(s.sim.map.name)) bakes.set(s.sim.map.name, (performance.now() - start) / 1000);
+  return s;
+}
 
 /** Free standing spots spiralling out from the middle, so squads sit beside their rivals. */
 function spots(sim: Sim, count: number): Vec3[] {
@@ -126,22 +136,18 @@ const at = (values: readonly number[], p: number): number => {
 const ms = (v: number): string => v.toFixed(v < 10 ? 2 : 1);
 const spread = (v: readonly number[]): string => `${ms(at(v, 0.5))} / ${ms(at(v, 0.95))} / ${ms(at(v, 0.99))}`;
 
-function row(size: number, t: Timing): string {
+function row(size: number, s: Session, t: Timing): string {
   const budget = (at(t.total, 0.95) / (DT * 1000)) * 100;
-  return `| ${size} | ${spread(t.think)} | ${spread(t.step)} | ${spread(t.total)} | ${budget.toFixed(0)}% | ${(t.shots / (t.total.length * DT)).toFixed(0)} |`;
+  return `| ${size} | ${s.sim.map.name} | ${spread(t.think)} | ${spread(t.step)} | ${spread(t.total)} | ${budget.toFixed(0)}% | ${(t.shots / (t.total.length * DT)).toFixed(0)} |`;
 }
 
 const HEAD = [
-  '| Contestants | Bots ms (median / p95 / p99) | Simulation ms | Total ms per tick | p95 share of a 60 Hz tick | Shots per second |',
-  '| --- | --- | --- | --- | --- | --- |',
+  '| Contestants | Map | Bots ms (median / p95 / p99) | Simulation ms | Total ms per tick | p95 share of a 60 Hz tick | Shots per second |',
+  '| --- | --- | --- | --- | --- | --- | --- |',
 ];
 
 const cpu = cpus();
 console.log(`${cpu[0]?.model.trim() ?? 'unknown CPU'} x ${cpu.length}, Node ${process.versions.node}, seed ${seed}`);
-// Baked once per map object, before any timing.
-const bakeStart = performance.now();
-buildNav(MODE_DEFS.trios!.map());
-console.log(`Basin navigation bake: ${((performance.now() - bakeStart) / 1000).toFixed(1)} s`);
 
 console.log(`\nCrowded encounter, ${seconds} s after 2 s of warm-up (headless node):\n`);
 console.log(HEAD.join('\n'));
@@ -149,13 +155,17 @@ for (const size of sizes) {
   const s = session(size);
   gather(s.sim);
   timed(s, 120, () => refill(s.sim));
-  console.log(row(size, timed(s, Math.round(seconds / DT), () => refill(s.sim))));
+  console.log(row(size, s, timed(s, Math.round(seconds / DT), () => refill(s.sim))));
 }
+console.log(`\nNavigation bake: ${[...bakes].map(([name, took]) => `${name} ${took.toFixed(1)} s`).join(', ')}`);
 
 if (matchSeconds > 0) {
   console.log(`\nFirst ${matchSeconds} s of an all-bot match, drop and looting included (headless node):\n`);
   console.log(HEAD.join('\n'));
-  for (const size of sizes) console.log(row(size, timed(session(size), Math.round(matchSeconds / DT))));
+  for (const size of sizes) {
+    const s = session(size);
+    console.log(row(size, s, timed(s, Math.round(matchSeconds / DT))));
+  }
 }
 
 if (flags.has('render')) await render();
@@ -169,8 +179,8 @@ async function render(): Promise<void> {
   const server = await preview({ preview: { port, strictPort: true }, logLevel: 'warn' });
   const browser = await chromium.launch();
   console.log(`\nSame encounter drawn at 1920x1080, ${quality} preset, Chromium ${browser.version()}, software WebGL (headless):\n`);
-  console.log('| Contestants | Frame ms (median / p95) | Draw calls (max) | Triangles (max) | Sim seconds per wall second |');
-  console.log('| --- | --- | --- | --- | --- |');
+  console.log('| Contestants | Map | Frame ms (median / p95) | Draw calls (max) | Triangles (max) | Sim seconds per wall second |');
+  console.log('| --- | --- | --- | --- | --- | --- |');
   try {
     for (const size of sizes) {
       const context = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
@@ -188,7 +198,7 @@ async function render(): Promise<void> {
       const places = spots(probe.sim, size);
       const measured = await page.evaluate(measure, { places, weapons: places.map((_, i) => loadout(i)), centre: CENTRE, warmup: 4000, window: 15_000 });
       console.log(
-        `| ${size} | ${ms(at(measured.frames, 0.5))} / ${ms(at(measured.frames, 0.95))} | ${measured.drawCalls} | ${measured.triangles} | ${measured.simRate.toFixed(2)} |`,
+        `| ${size} | ${probe.sim.map.name} | ${ms(at(measured.frames, 0.5))} / ${ms(at(measured.frames, 0.95))} | ${measured.drawCalls} | ${measured.triangles} | ${measured.simRate.toFixed(2)} |`,
       );
       await context.close();
     }

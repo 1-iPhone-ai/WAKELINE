@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import type { BotDebug } from '../src/app/contracts';
 import { vec } from '../src/core/math';
 import { botReport } from '../src/ui/hud/overlays';
-import { botViewTarget, followBot, panelSquad, SPECTATE_LINGER } from '../src/ui/match-info';
+import { botViewTarget, followBot, namedSquad, panelSquad, SPECTATE_LINGER } from '../src/ui/match-info';
 import { makeSim } from './helpers';
 
 /** Three squads of three; actor 0 is the local player. */
@@ -42,6 +42,21 @@ test('the developer view lingers on a bot that falls, then moves to the next one
   assert.equal(followBot(sim, 4), 5);
 });
 
+test('when the last bot in the list falls, the developer view goes round to the first, not to your own eyes', () => {
+  const sim = field();
+  sim.time = 10;
+  sim.actors[8]!.life = 'out';
+  sim.actors[8]!.outAt = sim.time - SPECTATE_LINGER;
+  assert.equal(followBot(sim, 8), 1);
+  // Your own view only once there is no bot left to watch.
+  for (const a of sim.actors) {
+    if (a.human) continue;
+    a.life = 'out';
+    a.outAt = sim.time - SPECTATE_LINGER;
+  }
+  assert.equal(followBot(sim, 8), null);
+});
+
 test('the squad panel marks a watched squad that is not yours', () => {
   const sim = field();
   assert.deepEqual(panelSquad(sim, sim.actors[2]!), { mine: true, style: panelSquad(sim, sim.actors[0]!).style });
@@ -49,6 +64,15 @@ test('the squad panel marks a watched squad that is not yours', () => {
   assert.equal(other.mine, false);
   assert.notEqual(other.style.color, panelSquad(sim, sim.actors[0]!).style.color);
   assert.notEqual(other.style.name, 'Your squad');
+});
+
+test('every squad of the largest match has a name of its own', () => {
+  const names = (squads: number, mine: number) => Array.from({ length: squads }, (_, i) => namedSquad(i, mine).name);
+  assert.deepEqual(names(6, 0), ['Your squad', 'Ember', 'Rose', 'Amber', 'Violet', 'Coral']);
+  for (const mine of [0, 7, 19]) assert.equal(new Set(names(20, mine)).size, 20, `viewing as squad ${mine}`);
+  assert.equal(namedSquad(9, 0).name, 'Ember 2');
+  assert.equal(namedSquad(17, 0).name, 'Ember 3');
+  assert.equal(namedSquad(9, 0).color, namedSquad(1, 0).color, 'the colours still come round again');
 });
 
 test('the developer panel says what the bot is doing, what it did before and when it changed', () => {

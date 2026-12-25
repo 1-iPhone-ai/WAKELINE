@@ -7,6 +7,7 @@ import type { PingMarkKind } from '../../sim/types';
 import { clamp01, h, setClass, setShown, setStyle, setText, svg } from '../dom';
 import { codeLabel, keycap, RichText } from '../glyphs';
 import { itemIcon, pingIcon } from '../icons';
+import { namedSquad } from '../match-info';
 import { actorName } from './types';
 import type { HudFrame } from './types';
 
@@ -173,7 +174,7 @@ export function botReport(sim: HudFrame['sim'], debug: BotDebug, device: HudFram
     ? `${codeLabel('BracketLeft', device)} ${codeLabel('BracketRight', device)} look through another bot`
     : `Pause, Watch bots, then ${codeLabel('B4', device)} ${codeLabel('B5', device)}`;
   return [
-    `${debug.name}${bot ? ` · ${squadStyle(bot.squad, home).name}` : ''} [${debug.role}]`,
+    `${debug.name}${bot ? ` · ${namedSquad(bot.squad, home).name}` : ''} [${debug.role}]`,
     `goal: ${debug.goal}`,
     was,
     `why: ${debug.reason}`,

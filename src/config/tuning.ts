@@ -275,11 +275,11 @@ export const TRIOS = {
    */
   zone: {
     phases: [
-      { announce: 45, start: 135, end: 195, radius: 0.66, dps: 1.5 },
-      { announce: 260, start: 320, end: 380, radius: 0.46, dps: 3 },
-      { announce: 470, start: 520, end: 570, radius: 0.3, dps: 6 },
-      { announce: 575, start: 600, end: 630, radius: 0.16, dps: 12 },
-      { announce: 640, start: 660, end: 700, radius: 0, dps: 26 },
+      { announce: 60, start: 140, end: 205, radius: 0.9, dps: 1.5 },
+      { announce: 240, start: 290, end: 360, radius: 0.73, dps: 3 },
+      { announce: 390, start: 440, end: 510, radius: 0.54, dps: 6 },
+      { announce: 520, start: 560, end: 610, radius: 0.32, dps: 12 },
+      { announce: 630, start: 660, end: 710, radius: 0, dps: 26 },
     ],
     /** Extra damage per second for every second the final squeeze has been closing. */
     escalation: 0.2,

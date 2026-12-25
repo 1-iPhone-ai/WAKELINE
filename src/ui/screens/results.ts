@@ -1,8 +1,8 @@
 /** Round/match results: placements, grouped squads with you highlighted, and quick replay. */
 import type { MatchSummary, SummaryRow } from '../../app/contracts';
-import { squadStyle } from '../../config/teams';
 import { h } from '../dom';
 import { patternBadge } from '../icons';
+import { namedSquad } from '../match-info';
 import { button } from '../widgets';
 import { hintBar } from './common';
 import type { ScreenView, ShowData, UiContext } from './types';
@@ -61,7 +61,7 @@ function afterPlacement(summary: MatchSummary): string {
   if (summary.outcome !== 'loss' || reason !== 'Last squad standing') return reason;
   const mine = summary.rows.find((r) => r.you)?.squad ?? 0;
   const winner = summary.rows.find((r) => r.placement === 1);
-  return winner ? `${squadStyle(winner.squad, mine).name} was the last squad standing` : reason;
+  return winner ? `${namedSquad(winner.squad, mine).name} was the last squad standing` : reason;
 }
 
 function table(summary: MatchSummary, ctx: UiContext): HTMLElement {
@@ -79,7 +79,7 @@ function table(summary: MatchSummary, ctx: UiContext): HTMLElement {
   );
   const wrap = tableShell(columns, 'Player');
   for (const [squad, members] of squads) {
-    const style = squadStyle(squad, mine);
+    const style = namedSquad(squad, mine);
     const placement = members[0]!.placement;
     const title = h('div', 'wl-squad-title', patternBadge(style.pattern), h('span', 'wl-squad-name', style.name));
     if (placement !== undefined && bySquad.size > 1) title.append(h('span', 'wl-squad-place', `#${placement}`));

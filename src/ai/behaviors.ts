@@ -3,10 +3,10 @@
  * picture and the public rules such as the salt front), scores the situation, and the winner
  * proposes a plan. Later modes can add looting or returns as further entries.
  */
-import { CLOUD } from '../config/tuning';
+import { CLOUD, MOVE, VITALS, WAKE } from '../config/tuning';
 import { WEAPONS } from '../config/weapons';
 import type { Vec3 } from '../core/math';
-import { clone, distance, flatForward, flatRight, hdir, hdistance, lerp, vec } from '../core/math';
+import { clone, closestSegmentT, distance, flatForward, flatRight, hdir, hdistance, lerp, vec } from '../core/math';
 import type { Rng } from '../core/rng';
 import { eyePos } from '../sim/actor';
 import { chestPos } from '../sim/combat/hitbox';
@@ -14,12 +14,12 @@ import { sightClear } from '../sim/combat/vision';
 import { bestConsumable } from '../sim/combat/weapons';
 import type { Sim } from '../sim/sim';
 import { inReviveReach } from '../sim/squad/interact';
-import type { Actor, Circle, Device } from '../sim/types';
+import type { Actor, Circle, Device, Wake, Zone } from '../sim/types';
 import { atMark, EFFECTIVE_RANGE, PREFERRED_RANGE } from './combat';
 import { canPlace, chokeAnchors, groundToward, ready, throwSolution, towPlan } from './kit';
 import type { CastKind } from './kit';
 import { viewArc } from './perception';
-import type { Contact, Perception } from './perception';
+import type { Contact, Perception, SeenWake } from './perception';
 import type { Profile } from './profile';
 import type { Role, Squad } from './squad';
 import * as T from './tactics';
@@ -55,6 +55,8 @@ export interface Plan {
   holster: boolean;
   /** May slide-jump a wake for the squad on the way. */
   launch: boolean;
+  /** A hostile wake being ridden after whoever laid it: taken even into their midst. */
+  chase: number | null;
   cast: CastRequest | null;
   /** Trios: something to take or work once in reach. */
   use: Use | null;
@@ -74,10 +76,19 @@ export interface Memory {
   clearSince: number;
   /** Last time a revive was abandoned to fight. */
   brokeOffAt: number;
-  /** Trios: the salt-front phase this bot has set off inward for, until it is inside the circle. */
+  /** Trios: the salt-front phase this bot has set off inward for. It does not go back out in it. */
   rotating: number;
+  /** The phase in which it found it could not leave going any later, and the one it got inside for. */
+  urgent: number;
+  arrived: number;
+  /** Trios: until then, going in carries on, however far inside it has already got. */
+  pullUntil: number;
+  /** Trios: a fight being broken off: where they were, and until when to keep going regardless. */
+  breaking: { from: Vec3; until: number } | null;
   /** A squadmate's wake being followed to a downed ally: its two ends, and until when to bother. */
   follow: { target: number; from: Vec3; to: Vec3; creator: number; until: number } | null;
+  /** The last wake this bot chose not to take, and why (shown with its reason). */
+  passed: { at: number; why: string } | null;
 }
 
 export interface Ctx {
@@ -105,6 +116,8 @@ export interface Ctx {
   stalled: boolean;
   /** Could a walk from here ever arrive? */
   reachable(p: Vec3): boolean;
+  /** How far that walk would be, or Infinity. */
+  walk(p: Vec3): number;
 }
 
 export interface Behavior {
@@ -115,7 +128,7 @@ export interface Behavior {
 
 export const plan = (goal: string, why: string, p: Partial<Plan> = {}): Plan => ({
   goal, why, dest: null, stop: 0.6, sprint: false, crouch: false, look: null, fire: true, strafe: false,
-  heal: false, revive: null, guard: false, holster: false, launch: false, cast: null, use: null, focus: null, ...p,
+  heal: false, revive: null, guard: false, holster: false, launch: false, chase: null, cast: null, use: null, focus: null, ...p,
 });
 
 const hp = (a: Actor): number => a.health + a.shield;
@@ -209,30 +222,69 @@ function liveFrag(c: Ctx): Vec3 | null {
   return null;
 }
 
+/** The circle being closed on is the final one, which has no inside. */
+const lastCircle = (z: Zone): boolean => z.next.r <= 1;
+/** In the last circle, how near the point counts as being there. */
+const lastReach = (z: Zone): number => Math.max(4, z.current.r * 0.35);
+/** The ground to stay on once set off: inside the coming circle, or near the last one's point. */
+const coming = (z: Zone): Circle => (lastCircle(z) ? { x: z.next.x, z: z.next.z, r: lastReach(z) } : z.next);
+
+/**
+ * No time left for an errand that leads out again: going in could not be left any later, and `p`
+ * lies outside the ground to be on.
+ */
+export function outOfTime(c: Ctx, p: Vec3): boolean {
+  const z = c.sim.zone;
+  return !!z?.active && z.shrinkStart !== Infinity && c.memory.urgent === z.phase && T.outside(coming(z), p, 0);
+}
+
 const zone: Behavior = {
   goal: 'zone',
   score(c) {
     const z = c.sim.zone;
     if (!z?.active || c.me.life !== 'alive') return 0;
     if (T.outside(z.current, c.me.pos, 0.5)) return 900;
-    if (z.shrinkStart === Infinity || !T.outside(z.next, c.me.pos, 1.5)) {
+    // The last circle closes to a point, so nothing is ever inside the next one. What counts then is
+    // being near the middle, and from there the other behaviours fight. Otherwise, once properly
+    // inside, only stepping out again counts: a path brushing the edge is no reason to turn round.
+    const arrived = c.memory.arrived === z.phase;
+    const inside = lastCircle(z)
+      ? Math.hypot(c.me.pos.x - z.next.x, c.me.pos.z - z.next.z) <= lastReach(z) * (arrived ? 1.3 : 1)
+      : !T.outside(z.next, c.me.pos, arrived ? 0 : 1.5);
+    if (z.shrinkStart === Infinity) {
       c.memory.rotating = 0;
       return 0;
+    }
+    if (inside) {
+      c.memory.arrived = z.phase;
+      if (!trios(c) || c.sim.time >= c.memory.pullUntil) return 0;
     }
     const over = Math.hypot(c.me.pos.x - z.next.x, c.me.pos.z - z.next.z) - z.next.r;
     const left = z.shrinkStart - c.sim.time;
     if (!trios(c)) return left < over / 5.5 + 7 ? 650 : 0;
     // A long way round streets and channels: leave in good time, and drift early while it is quiet.
     const travel = (over * 1.3 + 10) / 5.5;
-    if (left < travel + 12) return 650;
-    // Once set off, carry on to the circle: turning back for supplies would only repeat the trip.
-    if (travel > 8) c.memory.rotating = z.phase;
-    return c.memory.rotating === z.phase ? 340 : 0;
+    // Once set off, carry on to the circle and stay in it (the loot choice goes by this too): turning
+    // back for supplies would only repeat the trip, or have the bot pacing to and fro at its edge.
+    // And what has become urgent stays so, though each step in shortens the way still to go.
+    if (left < travel + 12) c.memory.urgent = z.phase;
+    const urgent = c.memory.urgent === z.phase;
+    if (urgent || travel > 8) c.memory.rotating = z.phase;
+    const score = urgent ? 650 : c.memory.rotating === z.phase ? 340 : 0;
+    // Released right at the edge, the next errand's first steps would as often as not cross it again.
+    if (score && !inside) c.memory.pullUntil = c.sim.time + 3;
+    return score;
   },
   plan(c) {
     const z = c.sim.zone!;
-    const circle = z.next.r > 1 ? z.next : z.current;
-    let p = T.into(circle, c.me.pos, Math.min(trios(c) ? 25 : 4, circle.r * 0.4));
+    const last = lastCircle(z);
+    const circle = last ? z.current : z.next;
+    // In the last circle make for the point itself, a squad spread round it for as long as there is room.
+    const bearing = c.me.id * 2.4;
+    const spread = Math.min(3, z.current.r * 0.3);
+    let p = last
+      ? vec(z.next.x + Math.cos(bearing) * spread, c.me.pos.y, z.next.z + Math.sin(bearing) * spread)
+      : T.into(circle, c.me.pos, Math.min(trios(c) ? 25 : 4, circle.r * 0.4));
     // Stuck on the way: aim for a different part of the circle.
     if (c.stalled) p = T.into(circle, vec(circle.x + (p.z - circle.z), p.y, circle.z - (p.x - circle.x)), 2);
     const dest = T.footingIn(c.sim, circle, p, trios(c) ? [c.me.pos.y, 0.5, 3] : [c.me.pos.y, c.squad.home.y]) ?? p;
@@ -375,7 +427,15 @@ function wakeTo(c: Ctx, t: Actor): { from: Vec3; to: Vec3; creator: number } | n
   }
   if (!found || hdistance(me.pos, found.to) < 2.5) return null;
   const { to } = found;
-  return c.threats.some((th) => sim.time - th.updatedAt < 5 && hdistance(th.pos, to) < 10) ? null : found;
+  if (!c.threats.some((th) => sim.time - th.updatedAt < 5 && hdistance(th.pos, to) < 10)) return found;
+  pass(c, found.creator, ` to ${t.name}`, 'someone is waiting at the far end');
+  return null;
+}
+
+/** Note a wake this bot could have taken and will not. */
+function pass(c: Ctx, creator: number, where: string, why: string): void {
+  const whose = c.sim.actor(creator)?.human ? 'your' : 'the';
+  c.memory.passed = { at: c.sim.time, why: `not taking ${whose} wake${where}: ${why}` };
 }
 
 const follow: Behavior = {
@@ -383,11 +443,15 @@ const follow: Behavior = {
   score(c) {
     const r = c.squad.rescue;
     if (!r || c.me.life !== 'alive' || c.me.interaction || (r.rescuer !== c.me.id && r.cover !== c.me.id)) return 0;
+    const t = c.sim.actor(r.target);
+    const w = t && t.life === 'downed' ? wakeTo(c, t) : null;
+    if (!t || !w) return 0;
     const o = c.squad.order;
     // Told to hold or defend somewhere: that stands, wake or no wake.
-    if (o && (o.kind === 'hold' || o.kind === 'defend') && o.until > c.sim.time && !o.rejected.has(c.me.id)) return 0;
-    const t = c.sim.actor(r.target);
-    if (!t || t.life !== 'downed' || !wakeTo(c, t)) return 0;
+    if (o && (o.kind === 'hold' || o.kind === 'defend') && o.until > c.sim.time && !o.rejected.has(c.me.id)) {
+      pass(c, w.creator, ` to ${t.name}`, `${o.kind === 'hold' ? 'holding' : 'defending'} where told`);
+      return 0;
+    }
     // Above a standing call and a distant fight; the rescuer goes this way rather than any other
     // (short of going straight in for someone bleeding out).
     return r.rescuer === c.me.id ? 735 : 600;
@@ -410,6 +474,127 @@ const follow: Behavior = {
     memory.spotGoal = '';
     return plan('follow', `taking ${sim.actor(w.creator)?.human ? 'your' : 'the'} wake to ${t.name}`, {
       dest: clone(dest), stop: 0.8, sprint: true, look: th ? head(th.pos) : null,
+    });
+  },
+};
+
+/** Closer than this a quarry is simply fought; farther than this their wake does not reach. */
+const CHASE_NEAR = 8;
+const CHASE_FAR = 45;
+/** Metres of ribbon that must lie ahead of the point of joining for the ride to be worth the trip. */
+const CHASE_RUN = 4;
+
+interface Chase {
+  wake: Wake;
+  quarry: Contact;
+  /** Where to get onto the ribbon. */
+  entry: Vec3;
+  /** As far along it as this bot has seen. */
+  end: Vec3;
+}
+
+/**
+ * The nearest point of the seen part of a ribbon, on this level, that still has a worthwhile length
+ * of it ahead, and how much of it lies beyond that point.
+ */
+function entryTo(w: Wake, seen: SeenWake, p: Vec3): { at: Vec3; left: number } | null {
+  let ahead = 0;
+  let best: { at: Vec3; left: number } | null = null;
+  for (let i = seen.head - 1; i >= 0; i--) {
+    const a = w.points[i]!;
+    const b = w.points[i + 1]!;
+    const length = hdistance(a, b);
+    // Not past the last place from which enough of it is left to ride.
+    const t = Math.min(closestSegmentT(a, b, p), length > 0 ? (ahead + length - CHASE_RUN) / length : 0);
+    ahead += length;
+    // Only a stretch that has itself been in view can be made for.
+    if (t < 0 || !seen.points.has(i) || !seen.points.has(i + 1)) continue;
+    const at = lerp(a, b, t);
+    if (Math.abs(at.y - p.y) <= 1.2 && (!best || hdistance(at, p) < hdistance(best.at, p))) best = { at, left: ahead - t * length };
+  }
+  return best;
+}
+
+/**
+ * A hostile wake this bot has seen, that runs after whoever laid it and can be got onto before it
+ * fades. All that is judged is the seen part: the rest of the ribbon, and where it is going, is not
+ * known. Taking it is a choice: see `holdBack`.
+ */
+function chaseOf(c: Ctx): Chase | null {
+  const { me, sim, senses } = c;
+  if (me.life !== 'alive' || me.interaction || !sim.wakes.length) return null;
+  // Whoever is fetching or covering a downed squadmate does not go running off.
+  const r = c.squad.rescue;
+  if (r && (r.rescuer === me.id || r.cover === me.id)) return null;
+  const lead = anchor(c);
+  for (const w of sim.wakes) {
+    const seen = w.squad === me.squad ? undefined : senses.ribbons.get(w.id);
+    if (!seen) continue;
+    const quarry = senses.contacts.get(w.creator);
+    // There is nobody to go after unless something has been heard or seen of them since.
+    if (!quarry || quarry.downed || quarry.updatedAt < w.born - 0.5) continue;
+    // Once on it, ride it out.
+    const to = w.points[seen.head]!;
+    if (me.move.boost?.sourceId === w.id) return { wake: w, quarry, entry: to, end: to };
+    // Out of sight, they are taken to be at least as far along as the ribbon has been seen to run.
+    const mark = quarry.visible ? quarry.pos : to;
+    const far = hdistance(me.pos, mark);
+    if (far < CHASE_NEAR || far > CHASE_FAR || hdistance(to, mark) > far - 4) continue;
+    // Trios: the same restraint as for any fight nobody started.
+    if (trios(c) && !provoked(sim, me, c.allies) && far > Math.min(pickFight(c), longest(me))) continue;
+    // The player's squad does not chase away from them.
+    if (lead.human && hdistance(lead.pos, to) > 30) continue;
+    const entry = entryTo(w, seen, me.pos);
+    if (!entry) continue;
+    // On it before it fades, the long way round if the straight one is walled off.
+    const spare = (w.until - sim.time - 0.6) * MOVE.sprintSpeed;
+    let run = hdistance(me.pos, entry.at);
+    if (run > spare) continue;
+    if (run > 2 && !T.walkable(sim, me.pos, entry.at)) run = c.walk(entry.at);
+    // And only if getting on and riding is no longer than just walking there.
+    if (run > spare || (run > 3 && run + entry.left / WAKE.boostMultiplier > c.walk(to) + 1)) continue;
+    const no = holdBack(c, w, seen);
+    if (no) pass(c, w.creator, '', no);
+    else return { wake: w, quarry, entry: entry.at, end: to };
+  }
+  return null;
+}
+
+/** Why not to go down a wake that could otherwise be taken after them. */
+function holdBack(c: Ctx, w: Wake, seen: SeenWake): string | null {
+  const { me, sim } = c;
+  if (hp(me) < 60) return 'too hurt to chase';
+  if (!me.weapons.some((g) => g && g.ammo > 0)) return 'nothing loaded';
+  const end = w.points[seen.head]!;
+  if (T.outside(T.safeCircle(sim, 5), end, 0)) return 'it runs out into the salt';
+  // Those at or beyond its far end; anyone coming up behind is not waiting there.
+  const along = hdir(w.points[seen.tail]!, end);
+  const waiting = c.threats.filter((t) => sim.time - t.updatedAt < 6 && hdistance(t.pos, end) < 12
+    && (t.pos.x - end.x) * along.x + (t.pos.z - end.z) * along.z > -4).length;
+  const backing = c.allies.filter((a) => a.life === 'alive' && hdistance(a.pos, me.pos) < 15).length;
+  return waiting >= 2 && waiting > backing ? `${waiting} of them wait where it ends` : null;
+}
+
+/** A rival's ribbon is a way after them. */
+const pursue: Behavior = {
+  goal: 'pursue',
+  // Above a fight at range, and once set off (with the bonus for carrying on) above breaking off
+  // for a graze; below anyone on top of us, being badly hurt and the squad's own needs.
+  score(c) {
+    const o = c.squad.order;
+    if (o && o.until > c.sim.time && !o.rejected.has(c.me.id) && o.author !== c.me.id) return 0;
+    return chaseOf(c) ? 545 : 0;
+  },
+  plan(c) {
+    const { me, sim } = c;
+    const { wake, quarry, entry, end: to } = chaseOf(c)!;
+    // Get onto the ribbon first, then run its length.
+    const on = me.move.boost?.sourceId === wake.id || hdistance(me.pos, entry) < 1.5;
+    const laid = sim.actor(wake.creator);
+    // Whatever position was held before is behind us now.
+    c.memory.spotGoal = '';
+    return plan('pursue', `chasing ${laid?.human ? 'you along your' : `${laid?.name} along their`} wake`, {
+      dest: clone(on ? to : entry), stop: 0.8, sprint: true, look: head(quarry.pos), chase: wake.id,
     });
   },
 };
@@ -464,6 +649,113 @@ const watchLane: Behavior = {
   },
 };
 
+/**
+ * Trios: squads that are only bots do not fight every fight to the end. The player's squad does as
+ * the player does, so none of this applies to it.
+ */
+const careful = (c: Ctx): boolean => trios(c) && !c.squad.hasHuman;
+/** Beyond this, without an edge, a fight is held at range rather than walked into. */
+const HOLD_RANGE = 30;
+/** Without an edge, a lost sighting is followed up only this close. */
+const PUSH_WITHIN = 12;
+
+/** An edge in this fight: one of them is known to have gone down near there a moment ago. */
+function edge(c: Ctx, at: Vec3): boolean {
+  for (const k of c.senses.contacts.values()) {
+    if (k.downed && c.sim.time - k.updatedAt < 8 && hdistance(k.pos, at) < 30) return true;
+  }
+  return false;
+}
+
+/**
+ * Disengaging: who counts, how near is too near to turn away from, how far to get, and for how many
+ * seconds a break once begun is carried through (a threat hovering at the edge of being counted
+ * would otherwise turn a bot to and fro on the spot).
+ */
+const BREAK = { from: 55, within: 8, run: 35, room: 35, reset: 20, commit: 5 };
+
+/**
+ * The enemies a fight is being lost to, or null if it is worth staying in. Judged on what this bot
+ * knows: its own health, who it has seen or heard, and its squadmates on the squad panel.
+ */
+function losingTo(c: Ctx): Contact[] | null {
+  const { me, sim, senses } = c;
+  if (!careful(c) || me.life !== 'alive' || me.interaction) return null;
+  if (!provoked(sim, me, c.allies) && sim.time - senses.hurtAt > 6) return null;
+  // With the circle this small there is nowhere to run to.
+  if (sim.zone?.active && sim.zone.current.r < BREAK.room) return null;
+  const foes = c.threats.filter((t) => sim.time - t.updatedAt < 6 && hdistance(t.pos, me.pos) < BREAK.from);
+  if (!foes.length || foes.some((t) => t.visible && hdistance(t.pos, me.pos) < BREAK.within)) return null;
+  const standing = 1 + c.allies.filter((a) => a.life === 'alive').length;
+  const short = standing < 1 + c.allies.length || c.allies.length < 2;
+  const h = hp(me);
+  const r = c.squad.rescue;
+  // A revive under way is worth staying for.
+  if (r && r.cover === me.id && h >= 60 && sim.actor(r.target)?.revivedBy !== null) return null;
+  return h < (VITALS.health + me.maxShield) * c.profile.caution || foes.length > standing || (short && !edge(c, foes[0]!.pos)) ? foes : null;
+}
+
+/** A break under way that is still to be carried through: nobody has got on top of us meanwhile. */
+function stillBreaking(c: Ctx): Vec3 | null {
+  const b = c.memory.breaking;
+  if (!b || c.sim.time >= b.until || !careful(c) || c.me.life !== 'alive' || c.me.interaction) return null;
+  return c.threats.some((t) => t.visible && hdistance(t.pos, c.me.pos) < BREAK.within) ? null : b.from;
+}
+
+/** Somewhere to make for: away from them, toward the circle if outside its middle, out of sight if possible. */
+function retreatPoint(c: Ctx, from: Vec3): Vec3 | null {
+  const { me, sim } = c;
+  const z = sim.zone;
+  let away = hdir(from, me.pos);
+  if (z?.active && Math.hypot(me.pos.x - z.next.x, me.pos.z - z.next.z) > z.next.r * 0.6) {
+    const inward = hdir(me.pos, vec(z.next.x, me.pos.y, z.next.z));
+    away = hdir(vec(), vec(away.x + inward.x * 0.7, 0, away.z + inward.z * 0.7));
+  }
+  if (!away.x && !away.z) away = vec(1, 0, 0);
+  // Running out of the circle to come would only mean running back.
+  const keep = z?.active && z.shrinkStart !== Infinity ? coming(z) : null;
+  let open: Vec3 | null = null;
+  let beyond: Vec3 | null = null;
+  for (const angle of [0, 0.5, -0.5, 1.1, -1.1, 1.7, -1.7]) {
+    const dir = T.turned(away, angle);
+    const x = me.pos.x + dir.x * BREAK.run;
+    const z1 = me.pos.z + dir.z * BREAK.run;
+    const p = T.standPoint(sim, x, me.pos.y, z1) ?? T.standPoint(sim, x, 0.5, z1);
+    if (!p || T.outside(c.zone, p, 2) || !c.reachable(p)) continue;
+    if (T.outside(keep, p, 2)) beyond ??= p;
+    else if (!T.exposed(sim, c.eyes, T.up(p, 1.2))) return p;
+    else open ??= p;
+  }
+  // Out past it only for a bot already out there.
+  return open ?? (T.outside(keep, me.pos, 1.5) ? beyond : null);
+}
+
+/** A fight going badly is broken off, to patch up and come back with whoever is left. */
+const disengage: Behavior = {
+  goal: 'disengage',
+  // Above a fight at range and a hurt bot's nearby cover, below a revive, being badly hurt, the
+  // salt and anyone on top of us.
+  score: (c) => (losingTo(c) || stillBreaking(c) ? 565 : 0),
+  plan(c) {
+    const { me, sim } = c;
+    const foes = losingTo(c);
+    let from = c.memory.breaking?.from;
+    if (foes) {
+      c.squad.resetUntil = sim.time + BREAK.reset;
+      from = vec(foes.reduce((n, t) => n + t.pos.x, 0) / foes.length, me.pos.y, foes.reduce((n, t) => n + t.pos.z, 0) / foes.length);
+      c.memory.breaking = { from, until: sim.time + BREAK.commit };
+    }
+    const away = from!;
+    const dest = spot(c, 'disengage', away, 3, () => retreatPoint(c, away));
+    const clear = c.threats.every((t) => sim.time - t.updatedAt >= 6 || (!t.visible && hdistance(me.pos, t.pos) > 30));
+    const hurt = me.health < 75 || me.shield < me.maxShield - 30;
+    return plan('disengage', 'losing this one: breaking contact', {
+      dest: dest ? clone(dest) : null, stop: 2, sprint: !!dest, look: head(foes ? foes[0]!.pos : away),
+      heal: clear && hurt && sim.time - c.senses.hurtAt > 2, launch: true,
+    });
+  },
+};
+
 /** Two or more extra hostiles close by: a third party has walked in, or the squad is down to one. */
 function outnumbered(c: Ctx): boolean {
   const foes = c.threats.filter((t) => c.sim.time - t.updatedAt < 4 && hdistance(c.me.pos, t.pos) < 40).length;
@@ -476,8 +768,10 @@ const survive: Behavior = {
   score(c) {
     if (c.me.life !== 'alive' || !underThreat(c)) return 0;
     const h = hp(c.me);
-    // Trios: with nothing to patch up with and nobody actually on us, hiding achieves nothing.
-    if (trios(c) && !bestConsumable(c.me) && c.sim.time - c.me.lastHurtAt > 6 && !c.threats.some((t) => t.visible)) return 0;
+    // Trios: with nothing to patch up with and nobody actually on us, hiding achieves nothing. Someone
+    // seen a moment ago is still on us: ducking out of their sight must not call the hiding off.
+    if (trios(c) && !bestConsumable(c.me) && c.sim.time - c.me.lastHurtAt > 6
+      && !c.threats.some((t) => t.visible || c.sim.time - t.seenAt < 3)) return 0;
     if (h < 45) return 640;
     if (trios(c) && h < 130 && outnumbered(c)) return 540;
     if (h < 85 && bestConsumable(c.me)) return 560;
@@ -622,6 +916,8 @@ export const provoked = (sim: Sim, me: Actor, allies: readonly Actor[]): boolean
 
 /** How near an enemy has to be before a fight nobody started is worth picking. */
 const PICK_FIGHT = 32;
+/** A squad that has just broken off a fight takes on only what is right on top of it. */
+const pickFight = (c: Ctx): number => (c.sim.time < c.squad.resetUntil ? PICK_FIGHT / 2 : PICK_FIGHT);
 
 const engage: Behavior = {
   goal: 'engage',
@@ -633,7 +929,7 @@ const engage: Behavior = {
       // With five other squads about, fights on the doorstep are taken; the rest are left alone.
       const d = hdistance(c.me.pos, t.pos);
       if (!provoked(c.sim, c.me, c.allies)) {
-        if (d > Math.min(PICK_FIGHT, longest(c.me))) return 0;
+        if (d > Math.min(pickFight(c), longest(c.me))) return 0;
       } else if (d > (t.visible ? 90 : 60)) return 0;
     }
     if (t.visible && hdistance(c.me.pos, t.pos) < 8) return 760;
@@ -646,7 +942,13 @@ const engage: Behavior = {
     const prefer = Math.max(7, Math.min(24, gunRange(me)));
     const from = hdir(t.pos, me.pos);
     const at = (d: number): Vec3 => vec(t.pos.x + from.x * d, t.pos.y, t.pos.z + from.z * d);
+    const range = hdistance(me.pos, t.pos);
+    const wary = careful(c) && !edge(c, t.pos);
+    const resetting = careful(c) && sim.time < c.squad.resetUntil && !provoked(sim, me, c.allies);
+    const held = wary && range > HOLD_RANGE;
     const find = (): Vec3 | null => {
+      // Trade from here, from the best nearby cover with a line to them.
+      if (held) return T.firingSpot(sim, me.pos, me.pos, t.pos, Math.max(prefer, Math.min(range, 26)), opts(c));
       if (role === 'mover') return T.firingSpot(sim, at(prefer), me.pos, t.pos, prefer, opts(c));
       if (role === 'cover') {
         const far = Math.max(18, Math.min(30, prefer + 8));
@@ -658,9 +960,10 @@ const engage: Behavior = {
     };
     // Stay in place while the current spot still works; otherwise look again every few seconds.
     let p = spot(c, `engage-${role}`, t.pos, t.visible ? 4.5 : 3, find);
-    let why = `${role}: ${role === 'flanker' ? 'working around their side' : role === 'cover' ? 'holding an angle' : 'pressing forward'}`;
+    let why = held ? `${role}: trading from range`
+      : `${role}: ${role === 'flanker' ? 'working around their side' : role === 'cover' ? 'holding an angle' : 'pressing forward'}`;
     // Nobody holds an empty angle for long (hearing them does not count): movers go first.
-    const push = !t.visible && sim.time - t.seenAt > (role === 'mover' ? 3 : 7);
+    const push = !t.visible && sim.time - t.seenAt > (role === 'mover' ? 3 : 7) && !(wary && range > PUSH_WITHIN) && !resetting;
     if (push) {
       p = clone(t.pos);
       why = `${role}: closing on their last known position`;
@@ -717,6 +1020,23 @@ export function anchor(c: Ctx): Actor {
   return lead;
 }
 
+/**
+ * Where to go for a squadmate at `p`. Trios: a bot that has set off for the coming circle does not
+ * walk back out to one still outside it, only to be turned round again: it waits inside the edge
+ * (null: here will do).
+ */
+function keptIn(c: Ctx, p: Vec3): Vec3 | null {
+  const z = c.sim.zone;
+  if (!trios(c) || !z?.active || z.shrinkStart === Infinity) return p;
+  if (c.memory.rotating !== z.phase && c.memory.arrived !== z.phase) return p;
+  const ground = coming(z);
+  const margin = Math.min(6, ground.r * 0.3);
+  if (!T.outside(ground, p, margin)) return p;
+  const q = T.into(ground, p, margin);
+  const spot = T.standPoint(c.sim, q.x, c.me.pos.y, q.z);
+  return spot && hdistance(spot, c.me.pos) > 5 && c.reachable(spot) ? spot : null;
+}
+
 const regroup: Behavior = {
   goal: 'regroup',
   score(c) {
@@ -735,7 +1055,8 @@ const regroup: Behavior = {
   plan(c) {
     const lead = anchor(c);
     const holster = c.sim.time > 12 && !c.senses.contacts.size;
-    return plan('regroup', `rejoining ${lead.human ? 'you' : lead.name}`, { dest: clone(lead.pos), stop: 5, sprint: true, holster, launch: true });
+    const dest = keptIn(c, lead.pos);
+    return plan('regroup', `rejoining ${lead.human ? 'you' : lead.name}`, { dest: dest && clone(dest), stop: 5, sprint: true, holster, launch: true });
   },
 };
 
@@ -757,7 +1078,7 @@ const advance: Behavior = {
     const side = rank % 2 ? 2.2 : -2.2;
     const back = 3 + rank * 1.2;
     const p = vec(lead.pos.x - f.x * back + r.x * side, lead.pos.y, lead.pos.z - f.z * back + r.z * side);
-    const dest = hdistance(me.pos, p) < 2.5 ? null : T.standPoint(sim, p.x, p.y, p.z) ?? clone(lead.pos);
+    const dest = hdistance(me.pos, p) < 2.5 ? null : keptIn(c, T.standPoint(sim, p.x, p.y, p.z) ?? clone(lead.pos));
     const far = hdistance(me.pos, lead.pos);
     const look = dest ? null : vec(me.pos.x + f.x * 10, me.pos.y + 1.5, me.pos.z + f.z * 10);
     return plan('advance', `following ${lead.human ? 'you' : lead.name}`, { dest, stop: 1.5, sprint: far > 9, look, holster: quiet && far > 35, launch: far > 9 });
@@ -765,5 +1086,5 @@ const advance: Behavior = {
 };
 
 export const BEHAVIORS: readonly Behavior[] = [
-  downed, evade, zone, revive, follow, coverRescue, survive, order, engage, watchLane, recover, search, regroup, advance,
+  downed, evade, zone, revive, follow, pursue, coverRescue, disengage, survive, order, engage, watchLane, recover, search, regroup, advance,
 ];

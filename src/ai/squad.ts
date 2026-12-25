@@ -52,12 +52,14 @@ interface Report {
 const squadsIn = (sim: Sim): number => new Set(sim.actors.map((a) => a.squad)).size;
 const standing = (sim: Sim): number => squadsIn(sim) - sim.outSquads.size;
 /** Trios: from this salt-front phase, with this few squads left, bot squads close on the circle. */
-const HUNT = { phase: 3, squads: 2 };
+const HUNT = { phase: 3, squads: 3 };
 /**
  * Trios: while every squad is still in, a squad leader now and then moves to a neighbouring district,
- * so that the first fights do not all wait for the salt front.
+ * so that the first fights do not all wait for the salt front. After a squad is out, one that has seen
+ * and heard nobody for `quiet` seconds goes on doing so while there are more squads than the hunt
+ * waits for, so that the survivors of an early wipe do not all sit still.
  */
-const ROAM = { chance: 0.6, every: [60, 110] as const, choices: 3 };
+const ROAM = { chance: 0.6, every: [60, 110] as const, choices: 3, quiet: 45 };
 
 const ORDER_SECONDS: Partial<Record<PingMarkKind, number>> = {
   route: 12, door: 10, regroup: 12, hold: 18, defend: 18, push: 10, danger: 8, ammo: 10,
@@ -98,8 +100,12 @@ export class Squad {
   /** Acknowledgements bots still owe the player's latest call. */
   readonly acks: { bot: number; at: number; order: Order }[] = [];
   hasHuman = false;
+  /** Trios: until then, after breaking off a fight, the squad goes looking for no new one. */
+  resetUntil = 0;
   lastCalloutAt = -100;
   lastPingAt = -100;
+  /** When any of the squad last had a sight or a sound of somebody outside it. */
+  signAt = -100;
   private objective: Vec3 | null = null;
   private roam: Sim['map']['areas'][number] | null = null;
   private moveOnAt = 0;
@@ -357,11 +363,22 @@ export class Squad {
     if (sim.time >= this.moveOnAt) {
       const settled = this.moveOnAt > 0;
       this.moveOnAt = sim.time + this.rng.range(ROAM.every[0], ROAM.every[1]);
-      const moving = settled && standing(sim) >= squadsIn(sim) && this.rng.chance(ROAM.chance);
+      const restless = standing(sim) >= squadsIn(sim) || (standing(sim) > HUNT.squads && sim.time - this.signAt > ROAM.quiet);
+      const moving = settled && restless && this.rng.chance(ROAM.chance);
       const near = sim.map.areas.filter((a) => a !== area).sort((a, b) => hdistance(a.center, at) - hdistance(b.center, at));
       this.roam = moving ? near[this.rng.int(ROAM.choices)] ?? null : null;
     }
     if (this.roam) area = this.roam;
+    // A district the salt is leaving is no place to patrol (every point of it would come out on the
+    // rim): move to the nearest one the circle still holds, else into the circle itself.
+    if (circle) {
+      const margin = Math.min(20, circle.r * 0.4);
+      if (T.outside(circle, area!.center, margin)) {
+        const held = sim.map.areas.filter((a) => !T.outside(circle, a.center, margin));
+        held.sort((a, b) => hdistance(a.center, at) - hdistance(b.center, at));
+        area = held[0] ?? { center: vec(circle.x, at.y, circle.z), radius: circle.r };
+      }
+    }
     // Late on, with the count of squads public, a district search finds nobody: close on the middle of the circle.
     if (circle && z!.phase >= HUNT.phase && standing(sim) <= HUNT.squads) {
       area = { center: vec(circle.x, at.y, circle.z), radius: Math.max(20, circle.r * 0.5) };

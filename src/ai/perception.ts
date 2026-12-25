@@ -13,7 +13,7 @@ import { chestPos, headPos } from '../sim/combat/hitbox';
 import { sightClear } from '../sim/combat/vision';
 import type { GameEvent } from '../sim/events';
 import type { Sim } from '../sim/sim';
-import type { Actor, DeviceKind } from '../sim/types';
+import type { Actor, DeviceKind, Wake } from '../sim/types';
 import { Flag } from '../world/brush';
 import type { Profile } from './profile';
 
@@ -57,6 +57,18 @@ export interface KnownDevice {
   end: Vec3 | null;
   dir: Vec3 | null;
 }
+
+/** A rival's ribbon as far as a bot has seen it. */
+export interface SeenWake {
+  /** Indices of the ribbon points it has had a clear view of. */
+  points: Set<number>;
+  /** The furthest of them along the ribbon, and the nearest its start. */
+  head: number;
+  tail: number;
+}
+
+/** Ribbons further off than this are no use to anyone yet, and are not traced point by point. */
+const RIBBON_RANGE = 60;
 
 const FOCUS_YAW = 62 * DEG;
 const FOCUS_PITCH = 50 * DEG;
@@ -108,6 +120,11 @@ export class Perception {
   readonly devices = new Map<number, KnownDevice>();
   /** Wake ids this bot has seen or heard launch. */
   readonly wakes = new Set<number>();
+  /**
+   * How much of each rival wake this bot has seen. Hearing one launch says where to look, not where
+   * it runs: only what has been in view may be run along.
+   */
+  readonly ribbons = new Map<number, SeenWake>();
   /** Crosswind lanes it knows of: its own squad's, and enemy ones it has seen. */
   readonly lanes = new Set<number>();
   /** Last time this bot took hostile damage and the rough direction it came from. */
@@ -153,12 +170,36 @@ export class Perception {
       if (seen) this.lanes.add(d.id);
     }
     for (const w of sim.wakes) {
+      if (w.squad !== me.squad) {
+        this.trace(sim, me, eye, yaw, pitch, w);
+        continue;
+      }
+      // A squadmate's: enough to know it is there, the squad knows the way its own went.
       if (w.creator === me.id || this.wakes.has(w.id)) continue;
       const m = w.points[w.points.length >> 1]!;
       const at = vec(m.x, m.y + 0.6, m.z);
       if (viewArc(eye, yaw, pitch, at) && sightClear(sim, eye, at)) this.wakes.add(w.id);
     }
     this.checkStale(sim, me, eye, yaw, pitch);
+  }
+
+  /** Add whatever of a rival's ribbon is in view to what has been seen of it. */
+  private trace(sim: Sim, me: Actor, eye: Vec3, yaw: number, pitch: number, w: Wake): void {
+    if (hdistance(me.pos, w.points[0]!) > RIBBON_RANGE) return;
+    let seen = this.ribbons.get(w.id);
+    for (let i = 0; i < w.points.length; i++) {
+      if (seen?.points.has(i)) continue;
+      const p = w.points[i]!;
+      const at = vec(p.x, p.y + 0.6, p.z);
+      if (!viewArc(eye, yaw, pitch, at) || !sightClear(sim, eye, at)) continue;
+      if (!seen) {
+        this.ribbons.set(w.id, (seen = { points: new Set(), head: i, tail: i }));
+        this.wakes.add(w.id);
+      }
+      seen.points.add(i);
+      seen.head = Math.max(seen.head, i);
+      seen.tail = Math.min(seen.tail, i);
+    }
   }
 
   /** Re-check one tracked enemy this tick so aim never follows it through cover. */
@@ -336,6 +377,7 @@ export class Perception {
     }
     for (const id of this.devices.keys()) if (!sim.devices.some((d) => d.id === id)) this.devices.delete(id);
     for (const id of this.wakes) if (!sim.wakes.some((w) => w.id === id)) this.wakes.delete(id);
+    for (const id of this.ribbons.keys()) if (!sim.wakes.some((w) => w.id === id)) this.ribbons.delete(id);
     for (const id of this.lanes) if (!sim.devices.some((d) => d.id === id)) this.lanes.delete(id);
   }
 }

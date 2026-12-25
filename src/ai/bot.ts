@@ -23,6 +23,7 @@ import {
 } from './combat';
 import { newCast, ready, runCast } from './kit';
 import type { Cast } from './kit';
+import { pathLength } from './nav';
 import type { NavGraph, NavStats } from './nav';
 import { Perception } from './perception';
 import type { Contact } from './perception';
@@ -121,7 +122,7 @@ export class Bot implements Member {
     this.steering = new Steering(nav, stats, rng);
     this.memory = {
       spot: null, spotGoal: '', spotAt: -100, spotThreat: vec(), side: rng.chance(0.5) ? 1 : -1, screenedAt: -100,
-      clearFor: -1, clearSince: 0, brokeOffAt: -100, rotating: 0, follow: null,
+      clearFor: -1, clearSince: 0, brokeOffAt: -100, rotating: 0, urgent: 0, arrived: 0, pullUntil: 0, breaking: null, follow: null, passed: null,
     };
   }
 
@@ -226,6 +227,7 @@ export class Bot implements Member {
     // A brand-new face only counts once it has registered; someone already tracked stays in mind.
     for (const c of this.senses.contacts.values()) if (!c.downed && (!c.visible || c.known || sim.time >= c.readyAt)) threats.push(c);
     threats.sort((a, b) => rank(b) - rank(a) || a.id - b.id);
+    squad.signAt = Math.max(squad.signAt, this.senses.noiseAt, ...threats.map((c) => c.updatedAt));
     const eyes: Vec3[] = [];
     for (let i = 0; i < threats.length && eyes.length < 3; i++) {
       const c = threats[i]!;
@@ -244,6 +246,10 @@ export class Bot implements Member {
       },
       threats, eyes, zone: T.safeCircle(sim, 6), spend,
       stash: this.stash, stalled: this.steering.stalled, reachable: (p) => this.nav.reachable(me.pos, p),
+      walk: (p) => {
+        const path = this.nav.findPath(me.pos, p);
+        return path ? pathLength(me.pos, path) : Infinity;
+      },
     };
 
     let best = ALL_BEHAVIORS[ALL_BEHAVIORS.length - 1]!;
@@ -259,7 +265,8 @@ export class Bot implements Member {
     }
     const next = best.plan(ctx);
     this.adopt(sim, next);
-    this.why = next.why;
+    const passed = this.memory.passed;
+    this.why = passed?.at === sim.time ? `${next.why}; ${passed.why}` : next.why;
     this.hot = eyes;
   }
 
@@ -277,8 +284,10 @@ export class Bot implements Member {
       // Confirm it is still in view this very tick: aim never follows anyone through cover.
       if (target && !this.senses.track(sim, me, target)) target = null;
       // Running out of the salt (or away from a frag) beats trading at range. While a wake is
-      // carrying us, only someone right on top of us is worth dropping out of it for.
-      const hurried = plan.goal === 'follow' && me.move.boost ? 8 : plan.goal === 'zone' || plan.goal === 'evade' ? 18 : Infinity;
+      // carrying us, while running to catch a rival's, or while breaking off a lost fight, only
+      // someone right on top of us is worth stopping for.
+      const hurried = (plan.goal === 'follow' && me.move.boost) || plan.goal === 'pursue' || plan.goal === 'disengage' ? 8
+        : plan.goal === 'zone' || plan.goal === 'evade' ? 18 : Infinity;
       if (target && plan.sprint && hdistance(me.pos, target.pos) > hurried) target = null;
       // Trios: a long pot shot only starts a fight nobody asked for.
       if (target && sim.rules.id === 'trios' && hdistance(me.pos, target.pos) > 55 && !provoked(sim, me, allies)) target = null;
@@ -288,7 +297,8 @@ export class Bot implements Member {
     // Patching up is seen through unless someone is on top of us or is landing hits.
     const hit = sim.time - this.senses.hurtAt;
     const rushed = !!target && (hdistance(me.pos, target.pos) < 9 || hit < (me.heal ? 0.3 : 1));
-    this.patching = alive && !rushed && (me.heal ? true : plan.heal && !me.reload && bestConsumable(me) !== null);
+    // A wake is gone in seconds: whatever was being patched up waits.
+    this.patching = alive && !rushed && plan.chase === null && (me.heal ? true : plan.heal && !me.reload && bestConsumable(me) !== null);
 
     // Within reach of an errand (and nobody close in the sights): stand still and see to it.
     const use = alive && !this.cast && !committed ? plan.use : null;
@@ -341,7 +351,8 @@ export class Bot implements Member {
         if (!committed) this.steering.separate(sim, me, cmd, yaw, allies);
         this.steering.counter(me, cmd, yaw, this.senses.devices, !target);
         if (sprint && !committed) {
-          const lane = this.steering.ride(sim, me, cmd, yaw, this.senses, this.hot, plan.goal === 'engage' || plan.goal === 'search');
+          const chasing = plan.goal === 'engage' || plan.goal === 'search';
+          const lane = this.steering.ride(sim, me, cmd, yaw, this.senses, this.hot, chasing, plan.chase);
           // Look where the lane leads, or the head follows the route while the legs do not and the sprint drops.
           if (lane !== null) this.travelYaw = this.faceYaw = lane;
         }
@@ -462,7 +473,9 @@ export class Bot implements Member {
     // Downed: keep the guard toward the threat and crawl whichever way the legs go.
     if (me.life === 'downed' && plan.look) at = plan.look;
     else if (this.faceYaw !== null) yaw = this.faceYaw;
-    else if (plan.sprint && this.travelYaw !== null && !hurt) yaw = this.travelYaw;
+    // Running to catch a wake or out of a lost fight, keep facing the way the legs go or the sprint
+    // (and the ride) drops.
+    else if (plan.sprint && this.travelYaw !== null && (!hurt || plan.chase !== null || plan.goal === 'disengage')) yaw = this.travelYaw;
     else if (hurt) at = T.up(hurt, 1.2);
     else if (plan.look) at = plan.look;
     else if (this.travelYaw !== null) yaw = this.travelYaw + Math.sin(sim.time * 1.7 + me.id) * 0.25;

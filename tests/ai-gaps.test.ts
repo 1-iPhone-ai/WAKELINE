@@ -9,9 +9,10 @@ import { Steering } from '../src/ai/steering';
 import { towSpot } from '../src/ai/tactics';
 import { DropPlanner } from '../src/ai/trios/drop';
 import { CLOUD } from '../src/config/tuning';
-import { clone, hdir, hdistance, sub, vec, wrapAngle, yawFromDir } from '../src/core/math';
+import { clamp, clone, hdir, hdistance, pitchFromDir, sub, vec, wrapAngle, yawFromDir } from '../src/core/math';
 import type { Vec3 } from '../src/core/math';
 import { Rng } from '../src/core/rng';
+import { DT } from '../src/config/game';
 import { buildBreakwaterMap } from '../src/maps/breakwater';
 import { testMap } from '../src/maps/testmap';
 import { towSight } from '../src/sim/abilities/preview';
@@ -20,6 +21,7 @@ import { chestPos, headPos } from '../src/sim/combat/hitbox';
 import { sightClear } from '../src/sim/combat/vision';
 import { Btn, emptyCommand } from '../src/sim/commands';
 import type { Command } from '../src/sim/commands';
+import { eyePos } from '../src/sim/actor';
 import { railDir, railLength } from '../src/sim/dive';
 import type { GameEvent } from '../src/sim/events';
 import { createSkirmishRules } from '../src/sim/modes/skirmish';
@@ -175,23 +177,73 @@ test('a downed player is told who is coming and who is covering', () => {
 });
 
 /**
- * The drill's intended route, run by a scripted player: holster, sprint off the ramp head, slide
- * under the pipe, jump the gap (leaving a wake) and revive the ally at the winch.
+ * A plain human-like trigger finger: after a moment to react it turns, at a limited rate, onto the
+ * nearest enemy it can see and fires. Before the rescue only somebody close is worth stopping for.
+ * True while it has the command, which puts the route on hold.
  */
-function runDrill(sim: Sim, director: ReturnType<typeof createBotDirector>, limit: number, onEvent: (e: GameEvent) => void): void {
+function gunner(sim: Sim, me: Actor, seed: number): (cmd: Command, rescued: boolean, midJump: boolean) => boolean {
+  const rng = new Rng(seed * 7 + 3);
+  let seen = -1;
+  let since = 0;
+  let errY = 0;
+  let errP = 0;
+  let errAt = 0;
+  return (cmd, rescued, midJump) => {
+    const eye = eyePos(me);
+    let foe: Actor | null = null;
+    let near = Infinity;
+    for (const o of sim.actors) {
+      if (o.squad === me.squad || o.life !== 'alive') continue;
+      if (!sightClear(sim, eye, chestPos(o)) && !sightClear(sim, eye, headPos(o))) continue;
+      const d = hdistance(me.pos, o.pos);
+      if (d < near) [near, foe] = [d, o];
+    }
+    if (!foe) {
+      seen = -1;
+      return false;
+    }
+    if (foe.id !== seen) [seen, since] = [foe.id, sim.time];
+    if (sim.time - since <= 0.35 || (!rescued && (near >= 10 || midJump))) return false;
+    if (sim.time >= errAt) [errY, errP, errAt] = [rng.gaussian() * 0.025, rng.gaussian() * 0.015, sim.time + 0.2];
+    const to = sub(chestPos(foe), eye);
+    const yaw = yawFromDir(to) + errY;
+    cmd.dYaw = clamp(wrapAngle(yaw - (me.yaw + me.recoilYaw * 0.6)), -5 * DT, 5 * DT);
+    cmd.dPitch = clamp(pitchFromDir(to) + errP - (me.pitch + me.recoilPitch * 0.6), -5 * DT, 5 * DT);
+    if (me.holstered) cmd.held |= Btn.Slot1;
+    const gun = me.weapons[me.active];
+    if (gun && gun.ammo === 0 && !me.reload) cmd.held |= Btn.Reload;
+    if (Math.abs(wrapAngle(yaw - me.yaw)) < 0.04 && near < 40) cmd.held |= Btn.Ads;
+    if (Math.abs(wrapAngle(yaw - (me.yaw + me.recoilYaw + cmd.dYaw))) < 0.05) cmd.held |= Btn.Fire;
+    return true;
+  };
+}
+
+/**
+ * The drill's intended route, run by a scripted player: holster, sprint off the ramp head, slide
+ * under the pipe, jump the gap (leaving a wake), revive the ally at the winch and hold beside it.
+ * Given a `gunner` it also fights whoever it sees. Stops when the drill is decided.
+ */
+function runDrill(
+  sim: Sim, director: ReturnType<typeof createBotDirector>, limit: number, onEvent: (e: GameEvent) => void,
+  shoot?: ReturnType<typeof gunner>, onTick?: () => void,
+): void {
   const [me, ally] = sim.actors as [Actor, Actor];
   let phase = 0;
   let slid = false;
   let jumped = false;
   const cmds = new Map<number, Command>();
-  for (let i = 0; i < seconds(limit); i++) {
+  for (let i = 0; i < seconds(limit) && !sim.rules.outcome?.(sim); i++) {
     cmds.clear();
     director.think(sim, cmds);
     const cmd = emptyCommand();
     const face = (p: Vec3): void => void (cmd.dYaw = wrapAngle(yawFromDir(sub(p, me.pos)) - me.yaw));
     const head = vec(0, 2.4, 15);
     const beside = vec(ally.pos.x, 0, ally.pos.z + 1.2);
-    if (phase === 0) {
+    if (me.life === 'downed') {
+      cmd.held = Btn.Ads;
+    } else if (shoot?.(cmd, phase === 5, phase === 2 && slid && me.pos.z > -10)) {
+      // Aiming: the route waits.
+    } else if (phase === 0) {
       cmd.held = Btn.Holster;
       phase = 1;
     } else if (phase === 1) {
@@ -212,17 +264,46 @@ function runDrill(sim: Sim, director: ReturnType<typeof createBotDirector>, limi
       face(beside);
       cmd.moveY = 1;
       if (hdistance(me.pos, beside) < 0.4) phase = 4;
-    } else {
+    } else if (phase === 4) {
       face(ally.pos);
       cmd.held = Btn.Interact;
+      if (ally.life !== 'downed') phase = 5;
+    } else {
+      const post = vec(1.5, 0, -14.5);
+      face(post);
+      if (hdistance(me.pos, post) > 0.8) cmd.moveY = 1;
     }
     cmd.pressed = cmd.held & ~me.heldButtons;
     cmd.released = me.heldButtons & ~cmd.held;
-    cmds.set(me.id, cmd);
+    if (me.life !== 'out') cmds.set(me.id, cmd);
     sim.step(cmds);
     for (const e of sim.events) onEvent(e);
+    onTick?.();
   }
 }
+
+test('a player who shoots back in the drill usually lasts past the first rush, and often does not win', () => {
+  // The start positions are all that sets how hard the drill is. Too near the winch and most players
+  // are down before they have had a choice to make; too far and there is nothing to decide.
+  const map = buildBreakwaterMap();
+  const tries = 60;
+  let lasted = 0;
+  let won = 0;
+  for (let seed = 1; seed <= tries; seed++) {
+    const sim = new Sim(map, createSkirmishRules({
+      specialist: 'skiff', human: true, thirdParty: false, squads: 2, drill: true, round: 1, score: [],
+    }), seed);
+    const me = sim.actors[0]!;
+    let at12: boolean | null = null;
+    runDrill(sim, createBotDirector({ difficulty: 'normal', seed }), 90, () => {}, gunner(sim, me, seed), () => {
+      if (at12 === null && sim.time >= 12) at12 = me.life === 'alive';
+    });
+    if (at12 ?? me.life === 'alive') lasted++;
+    if (sim.rules.outcome?.(sim)?.winner === me.squad) won++;
+  }
+  assert.ok(lasted >= tries * 0.4 && lasted <= tries * 0.68, `alive at 12 s in ${lasted} of ${tries}`);
+  assert.ok(won >= tries * 0.24 && won <= tries * 0.55, `won ${won} of ${tries}`);
+});
 
 test('in the drill the covering bot takes the wake the player leaves toward the winch', () => {
   const map = buildBreakwaterMap();

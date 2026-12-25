@@ -5,6 +5,7 @@ import { DT } from '../config/game';
 import { createSettingsStore } from '../config/settings';
 import { clamp, wrapAngle } from '../core/math';
 import { createInput } from '../input/input';
+import { basinPhrase } from '../maps/trios-maps';
 import { createRenderer } from '../render/renderer';
 import { emptyCommand } from '../sim/commands';
 import type { Command, CommandAction } from '../sim/commands';
@@ -25,7 +26,6 @@ const randomSeed = (): number => crypto.getRandomValues(new Uint32Array(1))[0]! 
 const PITCH_LIMIT = 1.52;
 /** Time spent simulating per frame while skipping to the results. */
 const SKIP_SLICE_MS = 30;
-const BUILDING_BASIN = 'Building the salt basin';
 
 export function startApp(canvas: HTMLCanvasElement, uiRoot: HTMLElement): void {
   const params = new URLSearchParams(location.search);
@@ -66,6 +66,9 @@ export function startApp(canvas: HTMLCanvasElement, uiRoot: HTMLElement): void {
       squads: g.squads, human,
     };
   };
+
+  /** What the loading screen says while the basin for the size set is built. */
+  const building = (): string => `Building ${basinPhrase(store.settings.game.squads)}`;
 
   const useMap = (s: Session) => {
     if (s.sim.map.id !== loadedMap) {
@@ -128,7 +131,7 @@ export function startApp(canvas: HTMLCanvasElement, uiRoot: HTMLElement): void {
     paused = true;
     // Asked for now, while it still counts as the player's own click or key press.
     input.requestPointerLock();
-    ui.show('loading', { message: BUILDING_BASIN });
+    ui.show('loading', { message: building() });
     // One frame to paint the message, then the synchronous work.
     requestAnimationFrame(() => setTimeout(() => {
       loading = false;
@@ -302,7 +305,10 @@ export function startApp(canvas: HTMLCanvasElement, uiRoot: HTMLElement): void {
   /** Show results, spectating and returns as the match changes. */
   const followMatch = (s: Session) => {
     // The developer view ends with the overlay.
+    const watched = botView;
     botView = store.settings.game.devOverlay ? followBot(s.sim, botView) : null;
+    // Back in your own view without having asked: a button still held must not act on your character.
+    if (watched !== null && botView === null) input.latch();
     for (const e of events) {
       if (e.t === 'round' && e.phase === 'start') {
         useMap(s);
@@ -434,7 +440,7 @@ export function startApp(canvas: HTMLCanvasElement, uiRoot: HTMLElement): void {
     // A crash stopped the frame loop: its message stays.
     if (failed) return;
     // A finished match has only its results: there is nothing to resume.
-    if (loading) ui.show('loading', { message: BUILDING_BASIN });
+    if (loading) ui.show('loading', { message: building() });
     else if (session?.result) ui.show('results', { summary: session.summary() });
     else if (session) ui.show('pause');
     else ui.show('title');

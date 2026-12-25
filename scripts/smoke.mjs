@@ -2,12 +2,14 @@
  * Browser smoke test on the production build with every external request blocked. Range: title,
  * keyboard and mouse, pause and settings, reset, then the same path with a simulated DualSense, and
  * the whole intake course to its finish time by each of the two. Breakwater: the rescue drill driven
- * by keyboard and by controller, results, two retries, and a skirmish through a firefight,
- * elimination and spectating. Trios: mark a landing, drop, loot, inventory, elimination, skip to
- * results and two retries by keyboard and mouse, then a drop by controller.
+ * by keyboard and by controller (a teammate picked up by holding interact, the walk to the winch,
+ * results, two retries), and a skirmish through a firefight, elimination and spectating. Trios:
+ * mark a landing, drop, loot, inventory, elimination, skip to results and two retries by keyboard
+ * and mouse, then a drop by controller. Then a short launch of twelve squads on the wide basin: the
+ * menu, the loading screen, the map, a marked landing and the drop.
  * Writes screenshots to artifacts/smoke/ and exits non-zero on any failure.
  *
- *   npm run smoke            (builds first; pass --no-build to reuse dist/, --only=range|course|breakwater|trios)
+ *   npm run smoke            (builds first; pass --no-build to reuse dist/, --only=range|course|breakwater|trios|wide)
  */
 import { mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -543,11 +545,57 @@ async function reviveMarlo(page, hold, release) {
   return (await actor(page, 1))?.life === 'alive';
 }
 
+const pickUps = (page) => page.evaluate(() => window.__wakeline.session.sim.actor(0).stats.revives);
+
+/** Test shortcut: knock a squadmate down through the damage rules. */
+const knockDown = (page, id) =>
+  page.evaluate((i) => {
+    const s = window.__wakeline.session;
+    const a = s.sim.actor(i);
+    s.sim.damage({ victim: i, attacker: null, amount: 1000, source: 'zone', part: 'body', pos: { ...a.pos }, from: null });
+  }, id);
+
+/** Walk up to a downed squadmate (they crawl) and hold interact; true once the player has picked them up. */
+async function pickUp(page, id, drive, hold, release) {
+  const before = await pickUps(page);
+  const deadline = (await tickOf(page)) + 20 * 60;
+  const look = () =>
+    page.evaluate((i) => {
+      const w = window.__wakeline;
+      const [me, mate] = [w.session.sim.actor(0), w.session.sim.actor(i)];
+      const open = w.screen === 'none' && me.life === 'alive' && mate.life === 'downed'; // a menu freezes the sim
+      return { tick: w.session.sim.tick, open, dx: mate.pos.x - me.pos.x, dz: mate.pos.z - me.pos.z };
+    }, id);
+  let prompt = null;
+  for (let at = await look(); at.open && at.tick < deadline; at = await look()) {
+    if (Math.hypot(at.dx, at.dz) > 1.6) {
+      await drive(at.dx, at.dz, false);
+      await frames(page, 1);
+      continue;
+    }
+    await drive(0, 0, false);
+    await frames(page, 2);
+    prompt ??= await promptText(page);
+    await hold();
+    // Give the channel a moment to start, then wait for it to finish or break.
+    await frames(page, 4);
+    await page
+      .waitForFunction(() => window.__wakeline.screen !== 'none' || window.__wakeline.session.sim.actor(0).interaction?.kind !== 'revive', null, { timeout: 60000, polling: 100 })
+      .catch(() => {});
+    await release();
+    await frames(page, 2);
+  }
+  await drive(0, 0, false);
+  return { done: (await pickUps(page)) > before, prompt };
+}
+
 async function breakwaterDrill(device) {
   const pad = device === 'pad';
-  // Easy bots, a fixed seed and a small window: this run is about the input path.
+  // Easy bots, a fixed seed and a small window: this run is about the input path. The walk to the
+  // winch never shoots back, so whether it gets through depends on where the rivals go; with this
+  // seed it usually does. (How hard the drill is, is tested without a browser in tests/ai-gaps.)
   const { context, page, errors, blocked } = await openGame({
-    pad, settings: { game: { difficulty: 'easy', seed: 7 } }, viewport: { width: 960, height: 540 }, query: '&quality=low',
+    pad, settings: { game: { difficulty: 'easy', seed: 13 } }, viewport: { width: 960, height: 540 }, query: '&quality=low',
   });
   const held = new Set();
   const keys = async (want) => {
@@ -598,6 +646,8 @@ async function breakwaterDrill(device) {
 
   const restart = async () => {
     const screen = (await state(page)).screen;
+    // A menu that has only just appeared ignores confirm and restart, against mashed buttons.
+    if (screen !== 'none') await frames(page, 6);
     if (screen === 'results') {
       if (pad) await tap(0);
       else await page.keyboard.press('Enter');
@@ -607,13 +657,27 @@ async function breakwaterDrill(device) {
         await onScreen(page, 'pause');
       }
       await tap(3);
-    } else await page.keyboard.press('Backspace');
+    } else await page.keyboard.press(screen === 'eliminated' ? 'KeyR' : 'Backspace'); // there Backspace means "back"
     return until(page, () => window.__wakeline.screen === 'none' && window.__wakeline.session.sim.tick < 100);
   };
-  // Enemy fire or a stalled frame can spoil a try (this walk never shoots back), so there are
-  // eight; what failed is printed.
+  const holdInteract = () => (pad ? stick([2], [0, 0, 0, 0]) : keys(['KeyE']));
+  const letGo = () => (pad ? stick([], [0, 0, 0, 0]) : keys([]));
+
+  // The player's own pick-up. The covering teammate usually reaches Marlo before the walk below
+  // does, so that walk cannot show that holding interact works. Here the covering teammate, who
+  // starts beside the player, is knocked down and the player picks them up.
+  await knockDown(page, 2);
+  check(await until(page, () => window.__wakeline.session.sim.actor(2).life === 'downed'), `${device}: the covering teammate is knocked down (test shortcut)`);
+  const own = await pickUp(page, 2, drive, holdInteract, letGo);
+  check(own.done, `${device}: walking up and holding interact picks a teammate up (prompt: ${own.prompt})`);
+  await page.screenshot({ path: `${OUT}/${device}-drill-pickup.png` });
+  check(await restart(), `${device}: restart from the middle of a round (${pad ? 'pause, then Y' : 'Backspace'})`);
+
+  // Then the drill as laid out. Enemy fire or a stalled frame can spoil a try (this walk never
+  // shoots back), so there are eight; what failed is printed.
   let revived = false;
   let tries = 0;
+  let byPlayer = false;
   while (!revived && tries < 8) {
     // The seed is fixed, so each retry also sets off a little later: otherwise it can play out alike.
     if (tries++) {
@@ -621,18 +685,16 @@ async function breakwaterDrill(device) {
       await simWait(page, 0.5 * (tries - 1));
     }
     const arrived = await walkRoute(page, drive);
-    revived = arrived && (await reviveMarlo(
-      page,
-      () => (pad ? stick([2], [0, 0, 0, 0]) : keys(['KeyE'])),
-      () => (pad ? stick([], [0, 0, 0, 0]) : keys([])),
-    ));
+    const before = await pickUps(page);
+    revived = arrived && (await reviveMarlo(page, holdInteract, letGo));
+    byPlayer = (await pickUps(page)) > before;
     if (!revived) {
       const [me, ally] = [await actor(page, 0), await actor(page, 1)];
       console.log(`      try ${tries}: arrived ${arrived}, player ${me?.life} ${me?.health}, teammate ${ally?.life}, screen ${(await state(page)).screen}`);
     }
   }
   await page.screenshot({ path: `${OUT}/${device}-drill-rescue.png` });
-  check(revived, `${device}: walked to the winch and revived the teammate (try ${tries})`);
+  check(revived, `${device}: walked to the winch and the teammate there is up (try ${tries}, picked up by ${byPlayer ? 'the player' : 'the covering teammate'})`);
   const results = await page
     .waitForFunction(() => window.__wakeline.screen === 'results', null, { timeout: 200000, polling: 250 })
     .then(() => true, () => false);
@@ -1093,6 +1155,48 @@ async function triosPadRun() {
   await context.close();
 }
 
+/** Nine squads and more are played on the wide basin: enough of a launch to see that it is wired up. */
+async function wideRun() {
+  const { context, page, errors, blocked } = await openGame({ ...TRIOS_GAME, settings: { game: { difficulty: 'easy', seed: 5, squads: 12 } } });
+  const blurb = await page.locator('.wl-mode[data-mode="trios"] .wl-btn-sub').textContent();
+  check(/^12 squads of three on the wide basin\. Experimental/.test(blurb ?? ''), `wide: the title names the basin and calls the size experimental (${blurb})`);
+  // The loading screen goes once the map is built, so note what it said while it was up.
+  await page.evaluate(() => {
+    new MutationObserver(() => (window.__loading ??= document.querySelector('.wl-loading h2')?.textContent ?? undefined))
+      .observe(document.body, { subtree: true, childList: true });
+  });
+  for (let i = 0; i < 4; i++) await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Enter');
+  check(await inMatch(page), 'wide: a 12-squad match starts from the title');
+  const loading = await page.evaluate(() => window.__loading);
+  check(loading === 'Building the wide basin', `wide: the loading screen says what is being built (${loading})`);
+  const match = await page.evaluate(() => {
+    const s = window.__wakeline.session;
+    return { map: s.sim.map.id, players: s.sim.actors.length, rail: !!s.sim.rail, hud: document.querySelector('.wl-squads-left')?.textContent ?? '' };
+  });
+  check(match.map === 'great-basin' && match.players === 36 && match.rail && /^12\s*squads left$/.test(match.hud),
+    `wide: ${match.players} players start on the rail over ${match.map}, HUD says ${match.hud}`);
+  await page.screenshot({ path: `${OUT}/wide-rail.png` });
+  await page.keyboard.press('KeyM');
+  check(await onScreen(page, 'map'), 'wide: M opens the map');
+  await frames(page, 6);
+  const heading = await page.locator('.wl-map-title').textContent();
+  const mark = { x: -250, z: -250 };
+  await clickMap(page, mark);
+  const target = (await trios(page)).dive?.target;
+  check(heading === 'The Wide Basin' && flat(target, mark) < 6, `wide: ${heading}: a click marks a landing (${fmt(flat(target, mark))} m from the point)`);
+  await page.screenshot({ path: `${OUT}/wide-map.png` });
+  await page.keyboard.press('Escape');
+  check(await onScreen(page, 'none'), 'wide: Escape closes the map');
+  await page.keyboard.press('Space');
+  check(await until(page, () => window.__wakeline.session.sim.actor(window.__wakeline.session.playerId).dive?.phase !== 'rail'), 'wide: Space leaves the rail');
+  await simWait(page, 0.5);
+  await page.screenshot({ path: `${OUT}/wide-falling.png` });
+  check(errors.length === 0, `wide: no console errors ${errors.slice(0, 3).join(' | ')}`);
+  check(blocked.length === 0, `wide: no external requests ${blocked.slice(0, 3).join(' ')}`);
+  await context.close();
+}
+
 const only = process.argv.find((a) => a.startsWith('--only='))?.slice(7);
 try {
   if (!only || only === 'range') {
@@ -1112,6 +1216,7 @@ try {
     await triosKeyboardRun();
     await triosPadRun();
   }
+  if (!only || only === 'trios' || only === 'wide') await wideRun();
 } catch (err) {
   failures.push(String(err));
   console.error(err);

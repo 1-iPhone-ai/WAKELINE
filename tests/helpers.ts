@@ -50,3 +50,14 @@ export function aimAt(a: Actor, p: Vec3): void {
 }
 
 export const hspeed = (a: Actor): number => Math.hypot(a.vel.x, a.vel.z);
+
+/**
+ * Milliseconds of processor time this thread has used. Cost tests read this rather than the clock on
+ * the wall, so that waiting for a core on a busy machine does not count against the code. It moves in
+ * steps of a scheduler tick (a few ms): time one long call, or add up many short ones.
+ */
+export function cpuMs(): number {
+  // Node before 22.19 has only the whole process's figure.
+  const u = process.threadCpuUsage?.() ?? process.cpuUsage();
+  return (u.user + u.system) / 1000;
+}

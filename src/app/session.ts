@@ -79,7 +79,7 @@ export class Session {
       specialist: this.opts.specialist, human: this.opts.human, thirdParty: this.opts.thirdParty,
       squads: this.opts.squads, drill: this.opts.mode === 'drill', round: this.round, score: [...this.score],
     };
-    this.sim = new Sim(this.def.map(), this.def.rules(setup), seed, { wakes: this.opts.wakes });
+    this.sim = new Sim(this.def.map(this.opts.squads), this.def.rules(setup), seed, { wakes: this.opts.wakes });
     this.bots = createBotDirector({ difficulty: this.opts.difficulty, seed });
     this.playerId = this.sim.actors.find((a) => a.human)?.id ?? null;
     this.outcome = null;

@@ -1,5 +1,5 @@
 /** The launch rail and the dive: how high, how far from your mark, and what you can do about it. */
-import { clock, h, setShown, setText } from '../dom';
+import { clock, h, setClass, setShown, setText } from '../dom';
 import { RichText } from '../glyphs';
 import { dropStatus } from '../match-info';
 import type { HudFrame } from './types';
@@ -36,7 +36,8 @@ export class DropPanel {
     setText(this.title, drop.returning ? 'Called back: dropping in' : onRail ? 'On the launch rail' : drop.follow ? 'Dropping together' : 'Dropping, squad split');
     setText(this.altitude, `${Math.round(drop.altitude)} m`);
     setShown(this.markItem, drop.toMark !== null);
-    if (drop.toMark !== null) setText(this.mark, `${Math.round(drop.toMark)} m`);
+    if (drop.toMark !== null) setText(this.mark, `${Math.round(drop.toMark)} m${drop.outOfReach ? ', out of reach' : ''}`);
+    setClass(this.markItem, 'wl-drop-far', drop.outOfReach);
     setShown(this.railItem, drop.railLeft !== null);
     if (drop.railLeft !== null) setText(this.rail, clock(drop.railLeft));
     setShown(this.jump.el, onRail);

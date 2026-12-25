@@ -757,6 +757,7 @@
 .wl-drop-readout { display: flex; align-items: baseline; gap: 1.6em; }
 .wl-drop-readout span { display: flex; align-items: baseline; gap: 0.35em; color: var(--ink-dim); font-size: 0.86em; letter-spacing: 0.1em; text-transform: uppercase; }
 .wl-drop-readout b { color: var(--ink); font-size: 1.9em; letter-spacing: 0; }
+.wl-drop-readout .wl-drop-far b { color: var(--saffron); }
 .wl-drop-keys { display: flex; align-items: center; gap: 1.3em; }
 .wl-drop-keys > span { display: inline-flex; align-items: center; gap: 0.35em; }
 
@@ -766,6 +767,7 @@
 .wl-legend-rail::before { height: 0.24em !important; vertical-align: 0.22em !important; background: #8ff6ff; }
 .wl-legend-station::before { background: #ffb83d; border-radius: 50%; }
 .wl-legend-log::before { background: #ff8a2a; clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%); }
+.wl-legend-glide::before { height: 0.24em !important; vertical-align: 0.22em !important; background: repeating-linear-gradient(90deg, var(--teal) 0 0.25em, transparent 0.25em 0.45em); }
 
 .wl-inv-card.wl-trios { display: flex; flex-direction: column; width: min(76em, 100%); gap: 0.6em; overflow: hidden; }
 .wl-inv-card.wl-trios h2 { margin-bottom: 0; }

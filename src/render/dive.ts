@@ -11,7 +11,8 @@ import type { Actor } from '../sim/types';
 import type { FrameContext } from './context';
 
 const STREAKS = 56;
-const TRAILS = 32;
+/** One for every contestant of the largest Trios match. */
+const TRAILS = 60;
 const POINTS = 16;
 /** Seconds a trail point lasts, and between samples. */
 const LIFE = 0.75;

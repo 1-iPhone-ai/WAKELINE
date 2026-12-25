@@ -78,11 +78,34 @@ test('the skirmish wake record adds up over every round and is reported', () => 
   assert.equal(stats.get('Missed wake jumps'), '3');
 });
 
-test('trios is registered as one round on a single basin map', () => {
+test('trios is registered as one round on one of two basins', () => {
   assert.ok(availableModes().includes('trios'));
   const def = MODE_DEFS.trios!;
-  assert.equal(def.map(), def.map(), 'navigation is baked once per map object');
   assert.deepEqual([def.roundsToWin, def.maxRounds], [1, 1]);
+});
+
+test('up to eight squads play the basin and nine or more the wide one, keeping one built', () => {
+  const def = MODE_DEFS.trios!;
+  const basin = def.map(6);
+  assert.equal(basin.id, 'basin');
+  // Navigation is baked once per map object, so matches on the same basin share it.
+  for (const squads of [2, 3, 4, 6, 8, 0]) assert.equal(def.map(squads), basin, `${squads} squads`);
+  const wide = def.map(9);
+  assert.equal(wide.id, 'great-basin');
+  assert.equal(wide.bounds.max.x - wide.bounds.min.x, 800);
+  for (const squads of [12, 16, 20, 40]) assert.equal(def.map(squads), wide, `${squads} squads`);
+  // Only the basin last asked for is kept, so the other one's graph can be freed.
+  assert.notEqual(def.map(6), basin);
+});
+
+test('a session is played on the basin for its number of squads', () => {
+  const at = (squads: number): Session => new Session({
+    mode: 'trios', seed: 5, specialist: 'skiff', difficulty: 'normal', wakes: true, thirdParty: false, squads, human: true,
+  });
+  assert.equal(at(6).sim.map.id, 'basin');
+  const big = at(12);
+  assert.equal(big.sim.map.id, 'great-basin');
+  assert.equal(big.sim.actors.length, 36);
 });
 
 test('trios placements: squads that fall together share a place, and a draw between others is a defeat', () => {

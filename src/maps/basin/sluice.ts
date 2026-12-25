@@ -7,6 +7,8 @@ import type { Plot } from './kit';
 
 const SIDES = [-1, 1] as const;
 const DEPTH = 2.4;
+/** How far a footbridge's handrails run on past the lips of the canal. */
+const BANK = 0.2;
 
 export function sluice(p: Plot): void {
   canal(p);
@@ -36,23 +38,26 @@ function canal(p: Plot): void {
   p.water(28, -DEPTH + 0.02, -21, 14, 4);
 }
 
-/** Footbridges over every arm, and low pipes to slide under down in the channel. */
+/**
+ * Footbridges over every arm, and low pipes to slide under down in the channel. A plank runs from
+ * lip to lip: laid on over the banks it would share a plane with the floor there, and flicker.
+ */
 function crossings(p: Plot): void {
   const bridgeX = (x0: number, x1: number, z0: number, z1: number): void => {
     p.box(x0, -0.25, z0, x1, 0, z1, 'deck', SLICK);
-    p.railing(x0, z0 + 0.05, x1, z0 + 0.05, 0);
-    p.railing(x0, z1 - 0.05, x1, z1 - 0.05, 0);
+    p.railing(x0 - BANK, z0 + 0.05, x1 + BANK, z0 + 0.05, 0);
+    p.railing(x0 - BANK, z1 - 0.05, x1 + BANK, z1 - 0.05, 0);
   };
   const bridgeZ = (x0: number, x1: number, z0: number, z1: number): void => {
     p.box(x0, -0.25, z0, x1, 0, z1, 'deck', SLICK);
-    p.railing(x0 + 0.05, z0, x0 + 0.05, z1, 0);
-    p.railing(x1 - 0.05, z0, x1 - 0.05, z1, 0);
+    p.railing(x0 + 0.05, z0 - BANK, x0 + 0.05, z1 + BANK, 0);
+    p.railing(x1 - 0.05, z0 - BANK, x1 - 0.05, z1 + BANK, 0);
   };
-  bridgeZ(-31, -28.5, -16.2, -9.8);
-  bridgeX(-18.2, -11.8, 4, 6.4);
-  bridgeZ(-9.5, -7, 7.8, 14.2);
-  bridgeX(11.8, 18.2, 1, 3.4);
-  bridgeZ(27, 29.5, -24.2, -17.8);
+  bridgeZ(-31, -28.5, -16, -10);
+  bridgeX(-18, -12, 4, 6.4);
+  bridgeZ(-9.5, -7, 8, 14);
+  bridgeX(12, 18, 1, 3.4);
+  bridgeZ(27, 29.5, -24, -18);
   const under = -DEPTH + 1.5;
   p.pipe(-22, under, -13, 0.25, 6, 'z', 'pipe', SLICK);
   p.pipe(9, under, 11, 0.25, 6, 'z', 'pipe', SLICK);

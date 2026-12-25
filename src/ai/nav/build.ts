@@ -113,6 +113,7 @@ class Builder {
     this.mantleEdges();
     this.cableEdges();
     this.linkEdges();
+    this.extraDrops();
     this.connectExtras();
     return new NavMesh(this.map, this.world, this.pack());
   }
@@ -556,7 +557,6 @@ class Builder {
     for (let a = 0; a < this.gridCount; a++) {
       const mask = open[a]!;
       if (!mask) continue;
-      const ax = this.x[a]!, ay = this.y[a]!, az = this.z[a]!;
       const crouch = (this.flags[a]! & NODE.crouch) !== 0;
       for (let d = 0; d < 16; d++) {
         // Only look outward, toward sides without ground.
@@ -565,17 +565,45 @@ class Builder {
         const angle = (d * Math.PI) / 8;
         const ux = Math.cos(angle);
         const uz = Math.sin(angle);
-        // A clean ledge: level ground up to the edge (not down a staircase and over its rail).
-        let edge = NaN;
-        for (let s = 0.1; s <= 1.21; s += 0.1) {
-          const y = this.support(ax + ux * s, az + uz * s, ay - 0.45, ay + 0.42, 0);
-          if (Number.isNaN(y)) edge = s;
-          if (Number.isNaN(y) || Math.abs(y - ay) > 0.12) break;
-        }
+        const edge = this.ledge(a, ux, uz);
         if (Number.isNaN(edge)) continue;
-        if (!this.sweep(ax, ay + 0.45, az, ax + ux * (edge + 0.35), ay + 0.45, az + uz * (edge + 0.35), CROUCH)) continue;
         this.tryDrop(a, ux, uz, edge);
         if (!crouch) this.tryJump(a, ux, uz, edge, 0.3 + 0.93 * JUMP_SPEED_H * maxFlight);
+      }
+    }
+  }
+
+  /** How far from node `a`, heading (ux, uz), a clean ledge lies: NaN when there is none. */
+  private ledge(a: number, ux: number, uz: number): number {
+    const ax = this.x[a]!, ay = this.y[a]!, az = this.z[a]!;
+    // Level ground up to the edge (not down a staircase and over its rail).
+    let edge = NaN;
+    for (let s = 0.1; s <= 1.21; s += 0.1) {
+      const y = this.support(ax + ux * s, az + uz * s, ay - 0.45, ay + 0.42, 0);
+      if (Number.isNaN(y)) edge = s;
+      if (Number.isNaN(y) || Math.abs(y - ay) > 0.12) break;
+    }
+    if (Number.isNaN(edge)) return NaN;
+    const up = ay + this.lift(a);
+    return this.sweep(ax, up, az, ax + ux * (edge + 0.35), up, az + uz * (edge + 0.35), CROUCH) ? edge : NaN;
+  }
+
+  /** How far off the floor the way out over a ledge is tested: barely, where the roof only lets a crouch by. */
+  private lift(a: number): number {
+    return this.flags[a]! & NODE.crouch ? 0.02 : 0.45;
+  }
+
+  /**
+   * Places added after the ledge pass (the top of a wall too thin for the grid to stand on, say)
+   * need ways down of their own, or whoever climbs up there stays.
+   */
+  private extraDrops(): void {
+    for (let a = this.gridCount; a < this.x.length; a++) {
+      for (let d = 0; d < 8; d++) {
+        const ux = Math.cos((d * Math.PI) / 4);
+        const uz = Math.sin((d * Math.PI) / 4);
+        const edge = this.ledge(a, ux, uz);
+        if (!Number.isNaN(edge)) this.tryDrop(a, ux, uz, edge);
       }
     }
   }
@@ -587,10 +615,11 @@ class Builder {
       if (b < 0) continue;
       const bx = this.x[b]!, by = this.y[b]!, bz = this.z[b]!;
       // Walk out level, then fall.
-      if (!this.sweep(ax, ay + 0.45, az, bx, ay + 0.45, bz, CROUCH) || !this.sweep(bx, ay + 0.45, bz, bx, by + 0.02, bz, CROUCH)) continue;
+      const up = ay + this.lift(a);
+      if (!this.sweep(ax, up, az, bx, up, bz, CROUCH) || !this.sweep(bx, up, bz, bx, by + 0.02, bz, CROUCH)) continue;
       const fall = ay - by;
       // Something low overhead on the way out (a lintel, a windscreen): go crouched.
-      const low = this.sweep(ax, ay + 0.45, az, bx, ay + 0.45, bz, STAND - 0.3) ? 0 : 1;
+      const low = this.sweep(ax, up, az, bx, up, bz, STAND - 0.3) ? 0 : 1;
       this.addSpecial(a, b, Math.hypot(bx - ax, bz - az) + 0.6 + fall * 0.2 + (fall > 5.3 ? 3 : 0), ACT.drop, -1, low);
       return;
     }

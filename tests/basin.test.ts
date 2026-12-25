@@ -7,14 +7,19 @@ import { MOVE } from '../src/config/tuning';
 import { vec } from '../src/core/math';
 import type { Vec3 } from '../src/core/math';
 import { DISTRICTS, LANES, STATIONS, buildBasinMap } from '../src/maps/basin';
+import { RIM } from '../src/maps/basin/ground';
+import { Btn, emptyCommand } from '../src/sim/commands';
+import { testRules } from '../src/sim/modes/test';
+import { Sim } from '../src/sim/sim';
 import { Flag } from '../src/world/brush';
 import { CollisionWorld } from '../src/world/collision';
+import { cpuMs } from './helpers';
 
 const map = buildBasinMap();
 const world = new CollisionWorld(map.brushes);
-const bakeStart = performance.now();
+const bakeStart = cpuMs();
 const nav = buildNav(map);
-const bakeMs = performance.now() - bakeStart;
+const bakeMs = cpuMs() - bakeStart;
 
 const at = (p: Vec3) => `(${p.x.toFixed(1)}, ${p.y.toFixed(1)}, ${p.z.toFixed(1)})`;
 const flat = (a: Vec3, b: Vec3) => Math.hypot(a.x - b.x, a.z - b.z);
@@ -215,7 +220,34 @@ test('the wake lanes run straight and clear', () => {
 });
 
 test('navigation bakes quickly enough to do at match start', () => {
-  // Measured at about 3 s on a development machine; the bound leaves room for a loaded one.
+  // Processor time, so a busy machine does not count: the bound is several times what the bake takes.
   assert.ok(bakeMs < 12_000, `bake took ${bakeMs.toFixed(0)} ms`);
   assert.ok(nav.nodeCount > 200_000);
+});
+
+test('the cliffs round the rim cannot be walked or jumped up', () => {
+  // Sprint and hop into each side and into two corners, from just inside the rim.
+  for (const [x, z, dx, dz] of [[252, 7, 1, 0], [-252, 33, -1, 0], [91, -255, 0, -1], [-91, 252, 0, 1], [256, -256, 1, -1], [-256, 256, -1, 1]] as const) {
+    const sim = new Sim(map, testRules([{ pos: vec(x, 0.01, z), yaw: Math.atan2(-dx, -dz), squad: 0 }]), 1);
+    const a = sim.actors[0]!;
+    let highest = 0;
+    let farthest = 0;
+    for (let t = 0; t < 600; t++) {
+      const c = emptyCommand();
+      c.moveY = 1;
+      c.held = t % 50 === 0 ? Btn.Sprint | Btn.Jump : Btn.Sprint;
+      c.pressed = t % 50 === 0 ? Btn.Jump : 0;
+      sim.step(new Map([[0, c]]));
+      highest = Math.max(highest, a.pos.y);
+      farthest = Math.max(farthest, Math.abs(a.pos.x), Math.abs(a.pos.z));
+    }
+    assert.ok(highest > 0.5 && highest < 1.2, `at ${at(a.pos)} a jump reached ${highest.toFixed(2)} m`);
+    assert.ok(farthest < RIM, `${at(a.pos)}: got ${farthest.toFixed(1)} m out, past the foot of the cliff`);
+    for (let t = 0; t < 60; t++) sim.step(new Map());
+    assert.ok(a.move.grounded, `left in the air at ${at(a.pos)}`);
+  }
+  for (let n = 0; n < nav.d.count; n++) {
+    const p = nav.nodePos(n);
+    assert.ok(Math.max(Math.abs(p.x), Math.abs(p.z)) < RIM || p.y < 0.6, `a bot can stand on the cliff at ${at(p)}`);
+  }
 });

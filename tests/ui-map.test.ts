@@ -71,3 +71,17 @@ test('with nothing in the way a log is named just below its diamond, as before',
   assert.equal(name.x, STATION.x + 100);
   assert.equal(name.y, STATION.y + 50 + 15);
 });
+
+test('squadmates standing together are both named, one above the other', () => {
+  const sim = makeSim([
+    { squad: 0, human: true, pos: vec(-30, 0.01, 30) },
+    { squad: 0, pos: vec(10, 0.01, 10) },
+    { squad: 0, pos: vec(10.5, 0.01, 10) },
+  ]);
+  const texts: Text[] = [];
+  drawFullMap(recorder(texts), image, sim, sim.actors[0]!, 500, 500, 1);
+  const [a, b] = [1, 2].map((i) => texts.find((t) => t.text === sim.actors[i]!.name)!);
+  assert.ok(a && b, 'both mates are named');
+  assert.ok(Math.abs(a.y - b.y) >= 12, `the names are ${Math.abs(a.y - b.y)} px apart`);
+  assert.ok(Math.max(a.y, b.y) - 300 < 40, 'and stay by their arrows');
+});

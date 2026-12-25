@@ -1,7 +1,9 @@
 /**
  * Headless all-bot matches on fixed seeds. Flags matches that do not finish (or only end on the
- * mode's time limit), bots that stand still while they have somewhere to go, illegal returns and
- * crashes. Trios matches also report how the match went. Re-run a failing match with
+ * mode's time limit), bots that stand still while they have somewhere to go, bots that keep changing
+ * their mind without getting anywhere, illegal returns, crashes and Trios matches with a long spell
+ * in which nobody hits anybody. Trios matches also
+ * report how the match went. Re-run a failing match with
  * `--seed <n> --count 1`; add `--events 1` to list its downs, eliminations and returns.
  *
  *   npm run matches -- --mode trios --count 10 --seed 1 --difficulty normal
@@ -28,13 +30,25 @@ const showEvents = args.get('events') === '1';
 const LIMIT: Partial<Record<ModeId, number>> = { skirmish: 600, drill: 200, trios: 900 };
 /** A bot with somewhere to go that has not moved this far in this long is stuck. */
 const STUCK_WINDOW = 20;
+/**
+ * Stopping within this of its mark is arriving, not sticking: the longest any behaviour stops
+ * short is a squad leader's three metres, and a regroup's five.
+ */
+const arrivedWithin = (goal: string): number => (goal === 'regroup' ? 5.5 : 3.5);
 const STUCK_MOVE = 1.5;
+/** A bot that changes goal this often within `window` seconds, never `move` metres away, is dithering. */
+const DITHER = { changes: 12, window: 10, move: 3 };
+/** Trios: a longer wait than this between hits (after the first) is flagged. */
+const LONG_LULL = 200;
+/** Trios: squads already gone this early say the drop was a brawl. */
+const EARLY = 100;
 
 interface Trios {
   duration: number;
   firstPickup: number | null;
   firstFight: number | null;
   lull: number;
+  earlyOut: number;
   phases: number[];
   contested: number;
   third: number;
@@ -68,11 +82,15 @@ function play(mode: ModeId, seed: number): Report {
   });
   const trios = mode === 'trios';
   const limit = LIMIT[mode] ?? 600;
-  const anchor = new Map<number, { pos: Vec3; since: number }>();
+  /** Where each bot last moved from, and how long since then it has had somewhere else to be. */
+  const anchor = new Map<number, { pos: Vec3; waited: number }>();
   const involved = new Map<number, number>();
   const landedAt = new Map<number, number>();
   const armedAfter = new Map<number, number>();
   const stuck = new Map<number, string>();
+  /** Each bot's latest changes of goal, with where it stood at each. */
+  const minds = new Map<number, { at: number; goal: string; pos: Vec3 }[]>();
+  const dithering = new Map<number, string>();
   const log: string[] = [];
   let downs = 0;
   let unarmedDowns = 0;
@@ -80,6 +98,7 @@ function play(mode: ModeId, seed: number): Report {
   let wakes = 0;
   let zoneDeaths = 0;
   let abilities = 0;
+  let earlyOut = 0;
   const name = (id: number): string => `${s.sim.actor(id)?.name}#${s.sim.actor(id)?.squad}`;
   /** Who held a real gun before the step: an elimination in the same step empties their hands. */
   const hadGun = new Set<number>();
@@ -105,10 +124,35 @@ function play(mode: ModeId, seed: number): Report {
         log.push(`${s.time.toFixed(0)}s ${name(e.victim)} out (${e.source})`);
       } else if (e.t === 'revived') revives++;
       else if (e.t === 'returned') log.push(`${s.time.toFixed(0)}s ${name(e.actor)} returned by ${name(e.by)}`);
-      else if (e.t === 'squadOut') log.push(`${s.time.toFixed(0)}s squad ${e.squad} out`);
+      else if (e.t === 'squadOut') {
+        if (s.time <= EARLY) earlyOut++;
+        log.push(`${s.time.toFixed(0)}s squad ${e.squad} out`);
+      }
       else if (e.t === 'wakeStart') wakes++;
       else if (e.t === 'ability') abilities++;
-      else if (e.t === 'round') anchor.clear();
+      else if (e.t === 'round') {
+        anchor.clear();
+        minds.clear();
+      }
+    }
+    if (Math.round(s.time / DT) % 6 === 0) {
+      for (const a of s.sim.actors) {
+        const d = a.life === 'alive' && !a.dive ? s.bots.debug(a.id) : null;
+        if (!d) {
+          minds.delete(a.id);
+          continue;
+        }
+        let h = minds.get(a.id);
+        if (!h) minds.set(a.id, (h = []));
+        if (h[h.length - 1]?.at === d.changedAt) continue;
+        h.push({ at: d.changedAt, goal: d.goal, pos: { ...a.pos } });
+        while (d.changedAt - h[0]!.at > DITHER.window) h.shift();
+        // A fight is all changes of mind; what counts is a bot nobody is troubling.
+        const fighting = s.time - (involved.get(a.id) ?? -100) < 5;
+        if (h.length > DITHER.changes && !fighting && !dithering.has(a.id) && h.every((x) => distance(x.pos, a.pos) < DITHER.move)) {
+          dithering.set(a.id, `${a.name}${at(a.pos)} t=${s.time.toFixed(0)}s ${[...new Set(h.map((x) => x.goal))].join('/')}`);
+        }
+      }
     }
     if (Math.round(s.time / DT) % 30 === 0) {
       for (const a of s.sim.actors) {
@@ -123,14 +167,16 @@ function play(mode: ModeId, seed: number): Report {
         const prev = anchor.get(a.id);
         const fighting = s.time - (involved.get(a.id) ?? -100) < 5;
         if (!prev || distance(prev.pos, a.pos) > STUCK_MOVE || fighting) {
-          anchor.set(a.id, { pos: { ...a.pos }, since: s.time });
+          anchor.set(a.id, { pos: { ...a.pos }, waited: 0 });
           continue;
         }
-        if (s.time - prev.since <= STUCK_WINDOW || stuck.has(a.id)) continue;
-        // Standing still is only a fault for a bot that means to be somewhere else.
+        // Standing still is only a fault for a bot that means to be somewhere else: time spent
+        // holding cover or waiting at its mark does not count, however long before a new order.
         const d = s.bots.debug(a.id);
         const goal = d?.path[d.path.length - 1];
-        if (goal && hdistance(goal, a.pos) > 2.5) {
+        if (!goal || hdistance(goal, a.pos) <= arrivedWithin(d!.goal)) continue;
+        prev.waited += 30 * DT;
+        if (prev.waited > STUCK_WINDOW && !stuck.has(a.id)) {
           stuck.set(a.id, `${a.name}${at(a.pos)} t=${s.time.toFixed(0)}s ${d!.goal} to ${at(goal)}: ${d!.reason}`);
         }
       }
@@ -139,25 +185,28 @@ function play(mode: ModeId, seed: number): Report {
   const timeout = !s.result || s.result.reason === 'Time limit';
   const m = s.sim.metrics;
   const illegal = m.illegalReturns;
-  const ok = !timeout && stuck.size === 0 && illegal === 0;
+  const lulled = trios && m.longestLull > LONG_LULL;
+  const ok = !timeout && stuck.size === 0 && dithering.size === 0 && illegal === 0 && !lulled;
   const winner = s.result ? (s.result.winner === null ? 'draw' : `squad ${s.result.winner}`) : 'UNFINISHED';
   const problems =
     (timeout ? ` TIMEOUT (${s.result?.reason ?? 'no result'})` : '') +
     (stuck.size ? ` STUCK ${[...stuck.values()].join(' | ')}` : '') +
-    (illegal ? ` ILLEGAL RETURNS ${illegal}` : '');
+    (dithering.size ? ` DITHERING ${[...dithering.values()].join(' | ')}` : '') +
+    (illegal ? ` ILLEGAL RETURNS ${illegal}` : '') +
+    (lulled ? ` LONG LULL ${m.longestLull.toFixed(0)}s` : '');
   let line: string;
   let info: Trios | null = null;
   if (trios) {
     const armed = [...armedAfter.values()];
     info = {
-      duration: s.time, firstPickup: m.firstPickupAt, firstFight: m.firstFightAt, lull: m.longestLull, phases: m.squadsByPhase,
+      duration: s.time, firstPickup: m.firstPickupAt, firstFight: m.firstFightAt, lull: m.longestLull, earlyOut, phases: m.squadsByPhase,
       contested: m.contestedDrops, third: m.thirdParty, zoneDeaths: m.zoneDeaths, revives: m.revives, returns: m.returns,
       illegal, downs, unarmedDowns, armed, unarmed: s.sim.actors.length - armed.length,
     };
     line =
       `trios seed ${seed}: ${winner} in ${s.time.toFixed(0)}s (${s.result?.reason ?? 'no result'}), ` +
       `first pickup ${clock(m.firstPickupAt)}, first fight ${clock(m.firstFightAt)}, longest lull ${m.longestLull.toFixed(0)}s, ` +
-      `squads by phase ${m.squadsByPhase.join('/') || '-'}, contested drops ${m.contestedDrops}, third parties ${m.thirdParty}, ` +
+      `squads out by ${EARLY}s ${earlyOut}, squads by phase ${m.squadsByPhase.join('/') || '-'}, contested drops ${m.contestedDrops}, third parties ${m.thirdParty}, ` +
       `downs ${downs} (${unarmedDowns} unarmed), revives ${m.revives}, returns ${m.returns}, zone deaths ${m.zoneDeaths}, ` +
       `armed ${armed.length}/${s.sim.actors.length} (median ${armed.length ? median(armed).toFixed(0) : '-'}s, ` +
       `max ${armed.length ? Math.max(...armed).toFixed(0) : '-'}s after landing), abilities ${abilities}${problems}`;
@@ -179,14 +228,15 @@ function overall(list: readonly Trios[]): string[] {
       ? `${label}: median ${median(values).toFixed(0)}${unit}, range ${Math.min(...values).toFixed(0)}-${Math.max(...values).toFixed(0)}${unit}`
       : `${label}: none`;
   const sum = (f: (t: Trios) => number): number => list.reduce((n, t) => n + f(t), 0);
-  const inWindow = list.filter((t) => t.duration >= 480 && t.duration <= 660).length;
+  const inWindow = list.filter((t) => t.duration >= 480 && t.duration <= 720).length;
   const downs = sum((t) => t.downs);
   return [
     `trios over ${list.length} matches`,
-    `  ${span('duration', list.map((t) => t.duration))}; ${inWindow} of ${list.length} within 8-11 minutes`,
+    `  ${span('duration', list.map((t) => t.duration))}; ${inWindow} of ${list.length} within 8-12 minutes`,
     `  ${span('first pickup', list.flatMap((t) => (t.firstPickup === null ? [] : [t.firstPickup])))}`,
     `  ${span('first fight', list.flatMap((t) => (t.firstFight === null ? [] : [t.firstFight])))}`,
-    `  ${span('longest lull', list.map((t) => t.lull))}`,
+    `  ${span('longest lull', list.map((t) => t.lull))}; over 100s in ${list.filter((t) => t.lull > 100).length}, over ${LONG_LULL}s in ${list.filter((t) => t.lull > LONG_LULL).length}`,
+    `  squads out by ${EARLY}s: ${(sum((t) => t.earlyOut) / list.length).toFixed(1)} a match, at most ${Math.max(...list.map((t) => t.earlyOut))}`,
     `  ${span('time to a real gun', list.flatMap((t) => t.armed))}; ${sum((t) => t.unarmed)} bots never found one`,
     `  downs ${downs}, of them ${sum((t) => t.unarmedDowns)} with only the Dart; third parties ${sum((t) => t.third)}; contested drops ${sum((t) => t.contested)}`,
     `  revives ${sum((t) => t.revives)}, returns ${sum((t) => t.returns)}, zone deaths ${sum((t) => t.zoneDeaths)}, illegal returns ${sum((t) => t.illegal)}`,

@@ -10,7 +10,7 @@ import { eyePos } from '../actor';
 import { switchWeapon } from '../combat/weapons';
 import type { InventoryOp } from '../commands';
 import { itemName } from '../items/inventory';
-import { dropStack, dropWeapon, inLootReach, openCrate, pickUp, rollCrate, scatter, stockDistrict, transferStack, whyNot } from '../items/loot';
+import { dropStack, dropWeapon, inLootReach, openCrate, pickUp, rollCrate, scatter, stockDistrict, transferStack, weaponLoot, whyNot } from '../items/loot';
 import { roomToStand } from '../dive';
 import type { Sim } from '../sim';
 import type { Actor, InteractCandidate, Item } from '../types';
@@ -125,7 +125,13 @@ function fallbackSpots(sim: Sim): Vec3[][] {
   });
 }
 
-/** Loot on every district's spots and in every crate, from the loot stream. */
+/** Guns put out in each district for every squad that could be sharing it. */
+const GUNS_PER_SQUAD = 3;
+
+/**
+ * Loot on every district's spots and in every crate, from the loot stream. Every district is sure of
+ * a squad's worth of guns; where there are more squads than districts, of more.
+ */
 export function stockWorld(sim: Sim): void {
   const rng = sim.rng.loot;
   const districts = new Map<string, Vec3[]>();
@@ -134,11 +140,19 @@ export function stockWorld(sim: Sim): void {
     if (spots) spots.push(s.pos);
     else districts.set(s.district, [s.pos]);
   }
-  for (const spots of districts.size ? districts.values() : fallbackSpots(sim)) {
+  const lists = districts.size ? [...districts.values()] : fallbackSpots(sim);
+  // stockDistrict already puts a gun on each of its first three spots.
+  const squads = new Set(sim.actors.map((a) => a.squad)).size;
+  const extra = Math.max(0, Math.ceil((GUNS_PER_SQUAD * squads) / lists.length) - 3);
+  for (const spots of lists) {
     const order = rng.shuffle([...spots]);
     stockDistrict(rng, Math.max(5, order.length)).forEach((cluster, i) => {
       scatter(sim, order[i % order.length]!, cluster, 0.45, i * 2.4);
     });
+    // The extra ones go on spots spread over the district, after the ordinary supplies.
+    for (let i = 0; i < extra; i++) {
+      scatter(sim, order[(5 + i * 2) % order.length]!, weaponLoot(rng), 0.45, i * 2.4 + 1.2);
+    }
   }
   for (const spot of sim.map.crateSpots) {
     const g = sim.world.groundAt(spot.pos.x, spot.pos.y + 1.5, spot.pos.z, 3);

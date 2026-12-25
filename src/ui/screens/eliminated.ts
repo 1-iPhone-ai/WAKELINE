@@ -4,10 +4,9 @@
  * rest of the match straight through to the results.
  */
 import type { UiFrame, UiIntent } from '../../app/contracts';
-import { squadStyle } from '../../config/teams';
 import { clock, h, setClass, setShown, setStyle, setText } from '../dom';
 import { patternBadge } from '../icons';
-import { placement, returnStatus, squadsAlive } from '../match-info';
+import { namedSquad, placement, returnStatus, squadsAlive } from '../match-info';
 import { button } from '../widgets';
 import { hintBar } from './common';
 import type { ScreenView, UiContext } from './types';
@@ -111,7 +110,7 @@ export function eliminatedScreen(ctx: UiContext): ScreenView {
     setShown(watching, !!watched);
     if (!watched || !sim) return;
     const me = sim.actors.find((a) => a.human);
-    const style = squadStyle(watched.squad, me?.squad ?? 0);
+    const style = namedSquad(watched.squad, me?.squad ?? 0);
     if (patternShown !== style.pattern) {
       patternShown = style.pattern;
       badge.textContent = '';

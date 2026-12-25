@@ -17,7 +17,7 @@ import { wakeReady } from '../sim/wake';
 import { Flag } from '../world/brush';
 import { createFollower } from './nav';
 import type { NavGraph, NavStats, PathFollower } from './nav';
-import type { KnownDevice } from './perception';
+import type { KnownDevice, SeenWake } from './perception';
 import { pressFor } from './press';
 import { turned, walkable } from './tactics';
 
@@ -240,7 +240,18 @@ export class Steering {
     if (!px && !pz) return;
     const cur = moveDir(cmd, viewYaw);
     const next = vec(cur.x + px * 0.8, 0, cur.z + pz * 0.8);
-    if (this.footing(sim, me.pos, next)) writeMove(cmd, viewYaw, next);
+    // Room is never worth walking into something for: two abreast at a doorway would hold each other
+    // against its jambs for good. Left on its own course, a body slides off such an edge.
+    if (this.footing(sim, me.pos, next) && !this.against(sim, me.pos, next)) writeMove(cmd, viewYaw, next);
+  }
+
+  /** Would a short step this way run the body into something solid? */
+  private against(sim: Sim, pos: Vec3, d: Vec3): boolean {
+    const len = Math.hypot(d.x, d.z);
+    if (len < 1e-3) return false;
+    const from = vec(pos.x, pos.y + 0.45 + BODY, pos.z);
+    const to = vec(from.x + (d.x / len) * 0.2, from.y, from.z + (d.z / len) * 0.2);
+    return sim.world.trace(from, to, MOVE.radius, BODY, Flag.Solid).fraction < 1;
   }
 
   /**
@@ -282,12 +293,15 @@ export class Steering {
 
   /**
    * Bend travel onto a perceived wake or gust running the same way (the boost itself is the
-   * sim's), unless it carries the rider in among remembered hostiles. An enemy's gust is fair to
-   * chase them along. Returns the yaw it is now steering, so the body can face that way.
+   * sim's), unless it carries the rider in among remembered hostiles. A rival's wake counts only as
+   * far as it has been seen. An enemy's gust is fair to chase them along, and so is the one wake the
+   * bot has decided to chase them down (`chased`). Returns the yaw it is now steering, so the body
+   * can face that way.
    */
   ride(
-    sim: Sim, me: Actor, cmd: Command, viewYaw: number, known: { wakes: ReadonlySet<number>; lanes: ReadonlySet<number> },
-    hot: readonly Vec3[], chasing = false,
+    sim: Sim, me: Actor, cmd: Command, viewYaw: number,
+    known: { wakes: ReadonlySet<number>; lanes: ReadonlySet<number>; ribbons: ReadonlyMap<number, SeenWake> },
+    hot: readonly Vec3[], chasing = false, chased: number | null = null,
   ): number | null {
     const d = moveDir(cmd, viewYaw);
     const len = hlength(d);
@@ -298,8 +312,13 @@ export class Steering {
     const bound = this.dest && hdistance(me.pos, this.dest) > 4 ? hdir(me.pos, this.dest) : dir;
     const risky = (end: Vec3): boolean => hot.some((h) => hdistance(h, end) < 12);
     for (const w of sim.wakes) {
-      if (!known.wakes.has(w.id) || w.creator === me.id || w.until - sim.time < 0.8 || risky(w.points[w.points.length - 1]!)) continue;
-      for (let i = 0; i + 1 < w.points.length; i++) {
+      if (w.creator === me.id || w.until - sim.time < 0.8) continue;
+      const seen = w.squad === me.squad ? undefined : known.ribbons.get(w.id);
+      if (w.squad === me.squad ? !known.wakes.has(w.id) : !seen) continue;
+      const head = seen?.head ?? w.points.length - 1;
+      if (w.id !== chased && risky(w.points[head]!)) continue;
+      for (let i = 0; i < head; i++) {
+        if (seen && !(seen.points.has(i) && seen.points.has(i + 1))) continue;
         const yaw = this.joinLane(me, cmd, viewYaw, bound, w.points[i]!, w.points[i + 1]!);
         if (yaw !== null) return yaw;
       }

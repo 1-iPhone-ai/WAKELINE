@@ -2,14 +2,17 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createBotDirector } from '../src/ai/director';
 import { buildNav, createFollower } from '../src/ai/nav';
+import { Squad } from '../src/ai/squad';
 import { gift, want } from '../src/ai/trios/gear';
 import { DT } from '../src/config/game';
 import { WEAPONS } from '../src/config/weapons';
 import { clamp, hdistance, vec, wrapAngle } from '../src/core/math';
+import { Rng } from '../src/core/rng';
 import { newMoveState, newWeapon } from '../src/sim/actor';
 import { emptyCommand } from '../src/sim/commands';
 import type { Command } from '../src/sim/commands';
 import type { GameEvent } from '../src/sim/events';
+import { scatter } from '../src/sim/items/loot';
 import { createTriosRules } from '../src/sim/modes/trios';
 import { Sim } from '../src/sim/sim';
 import type { Actor } from '../src/sim/types';
@@ -41,17 +44,19 @@ const MAP = fixture();
 
 interface Match {
   sim: Sim;
+  bots: ReturnType<typeof createBotDirector>;
   events: GameEvent[];
   /** Run the bots for `ticks`, or until `done`. `still` actors are given no commands. */
   play(ticks: number, still?: (a: Actor) => boolean, done?: () => boolean): void;
 }
 
-function match(human: boolean, seed = 7): Match {
-  const sim = new Sim(MAP, createTriosRules({ specialist: 'skiff', human, thirdParty: false, squads: 2, drill: false, round: 1, score: [] }), seed);
+function match(human: boolean, seed = 7, squads = 2): Match {
+  const sim = new Sim(MAP, createTriosRules({ specialist: 'skiff', human, thirdParty: false, squads, drill: false, round: 1, score: [] }), seed);
   const bots = createBotDirector({ difficulty: 'normal', seed });
   const events: GameEvent[] = [];
   return {
     sim,
+    bots,
     events,
     play(ticks, still = () => false, done = () => false) {
       for (let t = 0; t < ticks && !done(); t++) {
@@ -212,3 +217,278 @@ test('a swap is only ever one way, and only what is useless or surplus is given 
   assert.ok(gift(a, b) !== null, 'heavy rounds are no use to the giver');
   assert.equal(gift(b, a), null, 'and nothing to spare the other way');
 });
+
+test('bots close on the middle of the last circle instead of waiting where they are', () => {
+  const m = landedWithHuman();
+  const { sim } = m;
+  const squad = sim.actors.filter((a) => a.squad === 0 && !a.human);
+  const human = sim.actors.find((a) => a.squad === 0 && a.human)!;
+  const idle = (a: Actor) => a.squad !== 0 || a.human;
+  // The final squeeze as the front announces it: well inside a circle that will close to a point.
+  squad.forEach((a, i) => place(a, -18, -4 + i * 8));
+  place(human, -18, 0);
+  const z = sim.zone!;
+  Object.assign(z, {
+    current: { x: 0, z: 0, r: 45 }, from: { x: 0, z: 0, r: 45 }, next: { x: 8, z: 6, r: 0 },
+    shrinkStart: sim.time + 8, shrinkEnd: sim.time + 30,
+  });
+  const middle = vec(8, 0, 6);
+  assert.ok(squad.every((a) => hdistance(a.pos, middle) > 20), 'they start well out from the point');
+
+  m.play(seconds(8), idle);
+  for (const a of squad) assert.ok(hdistance(a.pos, middle) < 16, `${a.name} is ${hdistance(a.pos, middle).toFixed(1)} m out`);
+  m.play(seconds(19), idle);
+  // Nearly shut: standing on the point, or as near as the circle still allows.
+  for (const a of squad) assert.ok(hdistance(a.pos, middle) <= 5, `${a.name} is ${hdistance(a.pos, middle).toFixed(1)} m out`);
+});
+
+test('a bot squad losing a fight breaks it off; the squad with the player in it fights on', () => {
+  for (const human of [false, true]) {
+    const m = match(human, 5);
+    const { sim, bots } = m;
+    m.play(seconds(60), (a) => a.human, () => sim.actors.every((a) => !a.dive));
+    assert.ok(sim.actors.every((a) => !a.dive), 'everyone is down');
+    const ours = sim.actors.filter((a) => a.squad === 0);
+    const theirs = sim.actors.filter((a) => a.squad === 1);
+    // Twenty metres apart on open ground, both squads armed.
+    ours.forEach((a, i) => place(a, -14 + i * 3, 2));
+    theirs.forEach((a, i) => place(a, -14 + i * 3, -18));
+    for (const a of sim.actors) {
+      a.weapons = [newWeapon('latch'), newWeapon('dart')];
+      a.ammo = { light: 90, heavy: 0, shells: 0 };
+      a.yaw = a.squad === 0 ? 0 : Math.PI;
+    }
+    const bot = ours.find((a) => !a.human)!;
+    // Badly knocked about: shields gone, most of the health too.
+    bot.health = 60;
+    bot.shield = 0;
+    const from = vec(bot.pos.x, 1.5, -18);
+    const start = hdistance(bot.pos, theirs[0]!.pos);
+    sim.damage({ victim: bot.id, attacker: theirs[0]!.id, amount: 4, source: 'latch', part: 'body', pos: bot.pos, from });
+    let goal = '';
+    m.play(seconds(1.5), (a) => a.human || a.squad === 1, () => {
+      goal = bots.debug(bot.id)?.goal ?? '';
+      return goal === 'disengage';
+    });
+    if (human) assert.notEqual(goal, 'disengage', 'the player decides when their squad runs');
+    else {
+      assert.equal(goal, 'disengage', 'a bot squad breaks contact');
+      m.play(seconds(4), (a) => a.human || a.squad === 1);
+      assert.ok(hdistance(bot.pos, theirs[0]!.pos) > start + 8, `it got away (${hdistance(bot.pos, theirs[0]!.pos).toFixed(1)} m)`);
+    }
+  }
+});
+
+test('a squad does not patrol a district the salt is leaving: it moves to one the circle keeps', () => {
+  const m = landedWithHuman();
+  const { sim } = m;
+  Object.assign(sim.zone!, {
+    current: { x: 30, z: 0, r: 30 }, from: { x: 30, z: 0, r: 30 }, next: { x: 30, z: 0, r: 30 }, phase: 1,
+    shrinkStart: sim.time + 30, shrinkEnd: sim.time + 60,
+  });
+  const at = vec(-35, 0, 0);
+  const squad = new Squad(0, at, new Rng(3));
+  const goal = squad.objectiveFor(sim, at);
+  assert.ok(hdistance(goal, vec(35, 0, 0)) <= 16, `into the East district, not onto the rim (${goal.x.toFixed(1)}, ${goal.z.toFixed(1)})`);
+});
+
+test('an unarmed bot goes for a gun before anything else lying about', () => {
+  const m = match(false, 9);
+  const { sim, events } = m;
+  m.play(seconds(60), undefined, () => sim.actors.every((a) => !a.dive));
+  const squad = sim.actors.filter((a) => a.squad === 0);
+  const idle = (a: Actor) => a.squad !== 0 || a !== squad[1];
+  sim.actors.filter((a) => a.squad === 1).forEach((a, i) => place(a, 56 - i * 2, 56));
+  // A follower with nothing but the Dart, cells a few steps off one way and a gun further the other.
+  squad.forEach((a, i) => place(a, i * 2 - 2, 14));
+  const bot = squad[1]!;
+  bot.weapons = [newWeapon('dart'), null];
+  bot.maxShield = 75;
+  bot.shield = 0;
+  bot.backpack = 6;
+  sim.items.length = 0;
+  sim.crates.length = 0;
+  scatter(sim, vec(-8, 0, 14), [{ type: 'consumable', kind: 'cell', count: 4 }], 0);
+  scatter(sim, vec(16, 0, 14), [{ type: 'weapon', weapon: newWeapon('latch') }, { type: 'ammo', ammo: 'light', count: 90 }], 0);
+  const taken: string[] = [];
+  const before = events.length;
+  m.play(seconds(20), idle, () => {
+    for (const e of events.slice(before)) if (e.t === 'pickup' && e.actor === bot.id && !taken.includes(e.item.type)) taken.push(e.item.type);
+    return taken.includes('weapon');
+  });
+  assert.equal(taken[0], 'weapon', `first thing taken: ${taken[0] ?? 'nothing'}`);
+});
+
+test('a gun a few steps away is taken before an unarmed bot breaks off the fight', () => {
+  const m = match(false, 5);
+  const { sim, bots, events } = m;
+  m.play(seconds(60), undefined, () => sim.actors.every((a) => !a.dive));
+  const ours = sim.actors.filter((a) => a.squad === 0);
+  const theirs = sim.actors.filter((a) => a.squad === 1);
+  ours.forEach((a, i) => place(a, -14 + i * 3, 2));
+  theirs.forEach((a, i) => place(a, -14 + i * 3, -18));
+  // The squadmates have theirs, so nobody else has a claim on the one on the ground.
+  const bot = ours[1]!;
+  for (const a of ours) a.weapons = a === bot ? [newWeapon('dart'), null] : [newWeapon('latch'), newWeapon('dart')];
+  bot.health = 60;
+  bot.shield = 0;
+  bot.yaw = 0;
+  sim.items.length = 0;
+  sim.crates.length = 0;
+  scatter(sim, vec(bot.pos.x, 0, 8), [{ type: 'weapon', weapon: newWeapon('latch') }], 0);
+  sim.damage({ victim: bot.id, attacker: theirs[0]!.id, amount: 4, source: 'latch', part: 'body', pos: bot.pos, from: vec(bot.pos.x, 1.5, -18) });
+  const before = events.length;
+  const goals = new Set<string>();
+  let got = false;
+  // The fight is lost and the bot may start to run before it has made the gun out: it comes back for it.
+  m.play(seconds(3), (a) => a !== bot, () => {
+    goals.add(bots.debug(bot.id)?.goal ?? '');
+    got ||= events.slice(before).some((e) => e.t === 'pickup' && e.actor === bot.id && e.item.type === 'weapon');
+    return got;
+  });
+  assert.ok(got, `still unarmed after: ${[...goals].join(', ')}`);
+});
+
+test('with more squads than districts they share them out and make for different spots', () => {
+  const { sim, play } = match(false, 2, 8);
+  play(seconds(60), undefined, () => sim.actors.every((a) => !a.dive));
+  const leaders = sim.actors.filter((a) => a.id % 3 === 0);
+  assert.equal(leaders.length, 8);
+  const by = new Map<string, Actor[]>();
+  for (const a of leaders) {
+    const d = [...sim.map.areas].sort((p, q) => hdistance(a.pos, p.center) - hdistance(a.pos, q.center))[0]!.name;
+    by.set(d, [...(by.get(d) ?? []), a]);
+  }
+  const sizes = [...by.values()].map((v) => v.length);
+  assert.equal(sizes.length, DISTRICTS.length, 'no district left empty');
+  // Two each, but for the odd squad that goes where it likes.
+  assert.ok(Math.max(...sizes) <= 3, `none mobbed: ${sizes.join('/')}`);
+  for (const [name, list] of by) {
+    for (const a of list) for (const b of list) {
+      if (a.id < b.id) assert.ok(hdistance(a.pos, b.pos) > 2.5, `${name}: squads made for different spots`);
+    }
+  }
+});
+
+test('a district is sure of more guns when more squads could be sharing it', () => {
+  const floorGuns = (squads: number): number[] => {
+    const { sim, play } = match(false, 4, squads);
+    play(1);
+    return DISTRICTS.map(([, x, z]) => sim.items.filter((i) => i.item.type === 'weapon' && hdistance(i.pos, vec(x, 0, z)) < 10).length);
+  };
+  for (const n of floorGuns(10)) assert.ok(n >= 8, `ten squads: ${n} guns on the ground`);
+});
+
+test('after a squad is out, one that has had no sign of anyone for a while still moves on; one that has stays', () => {
+  const m = match(false, 11, 6);
+  const { sim } = m;
+  // One squad gone, five still in: more than the last-circle hunt waits for.
+  sim.outSquads.add(5);
+  const home = DISTRICTS[3];
+  const at = vec(home[1], 0, home[2]);
+  /** Whether the leader is ever sent out of its own district, over twenty chances to move. */
+  const movesOn = (quietFor: number): boolean => {
+    const squad = new Squad(0, at, new Rng(3));
+    for (let i = 0; i < 20; i++) {
+      sim.time = 100 + i * 111;
+      squad.signAt = sim.time - quietFor;
+      if (hdistance(squad.objectiveFor(sim, at), at) > 16) return true;
+    }
+    return false;
+  };
+  assert.equal(movesOn(5), false, 'someone was about a moment ago');
+  assert.equal(movesOn(90), true, 'nobody about for a minute and a half');
+});
+
+// ---------------------------------------------------------------- not dithering
+
+/** Ride out the drop, the second squad never acting, then park it far off in a corner. */
+function landedBots(seed: number): Match {
+  const m = match(false, seed);
+  m.play(seconds(60), (a) => a.squad !== 0, () => m.sim.actors.every((a) => !a.dive));
+  assert.ok(m.sim.actors.every((a) => !a.dive), 'everyone is down');
+  m.sim.actors.filter((a) => a.squad === 1).forEach((a, i) => place(a, 56 - i * 2, 56));
+  return m;
+}
+
+/** How often each of `who` changes its goal over `ticks`, with `still` given no commands. */
+function changesOfMind(m: Match, who: readonly Actor[], ticks: number, still: (a: Actor) => boolean): number[] {
+  const last = who.map((a) => m.bots.debug(a.id)!.goal);
+  const count = who.map(() => 0);
+  for (let t = 0; t < ticks; t++) {
+    m.play(1, still);
+    who.forEach((a, i) => {
+      const goal = m.bots.debug(a.id)!.goal;
+      if (goal === last[i]) return;
+      last[i] = goal;
+      count[i]!++;
+    });
+  }
+  return count;
+}
+
+test('going in to the coming circle, a bot does not pace to and fro at its edge over what lies there', () => {
+  const m = landedBots(7);
+  const { sim } = m;
+  const squad = sim.actors.filter((a) => a.squad === 0);
+  // The front is on the move and the circle it closes on ends at x = 0, the squad just outside it.
+  Object.assign(sim.zone!, {
+    current: { x: 0, z: 0, r: 80 }, from: { x: 0, z: 0, r: 80 }, next: { x: -20, z: 0, r: 20 }, phase: 2,
+    shrinkStart: sim.time - 1, shrinkEnd: sim.time + 200,
+  });
+  sim.items.length = 0;
+  squad.forEach((a, i) => {
+    place(a, 3, -4 + i * 4);
+    a.yaw = Math.PI / 2;
+    a.items = { cell: 0, pack: 0, dressing: 0 };
+    // Something for each to want, a hand's breadth inside the edge.
+    scatter(sim, vec(-0.2, 0, -4 + i * 4), [{ type: 'consumable', kind: 'dressing', count: 2 }], 0);
+  });
+  const changes = changesOfMind(m, squad, seconds(8), (a) => a.squad !== 0);
+  assert.ok(Math.max(...changes) <= 5, `changes of mind in eight seconds: ${changes.join(', ')}`);
+});
+
+test('a bot breaking off a fight carries it through instead of turning about at the edge of it', () => {
+  const m = landedBots(5);
+  const { sim } = m;
+  const ours = sim.actors.filter((a) => a.squad === 0);
+  const theirs = sim.actors.filter((a) => a.squad === 1);
+  // One of ours is down, and the others stand just within reach of the two who did it.
+  const down = ours[0]!;
+  // The other one goes to pick them up; this one is left looking at the odds.
+  const bot = ours[2]!;
+  place(down, -30, 30);
+  ours.slice(1).forEach((a, i) => place(a, -20 + i * 3, 30));
+  theirs.forEach((a, i) => place(a, -20 + i * 3, -23));
+  for (const a of sim.actors) {
+    a.weapons = [newWeapon('latch'), newWeapon('dart')];
+    a.ammo = { light: 90, heavy: 0, shells: 0 };
+    a.yaw = a.squad === 0 ? 0 : Math.PI;
+    a.health = 100;
+  }
+  sim.damage({ victim: down.id, attacker: theirs[0]!.id, amount: 400, source: 'latch', part: 'body', pos: down.pos, from: theirs[0]!.pos });
+  m.play(seconds(2), (a) => a.squad === 1, () => m.bots.debug(bot.id)!.goal === 'disengage');
+  assert.equal(m.bots.debug(bot.id)!.goal, 'disengage');
+  const [changes] = changesOfMind(m, [bot], seconds(4.5), (a) => a.squad === 1);
+  assert.equal(changes, 0, `changes of mind while getting away: ${changes}`);
+});
+
+test('hiding from someone seen a moment ago is not called off as they pass out of sight', () => {
+  const m = landedBots(9);
+  const { sim } = m;
+  const bot = sim.actors.find((a) => a.squad === 0)!;
+  const enemy = sim.actors.find((a) => a.squad === 1)!;
+  sim.actors.filter((a) => a.squad === 0 && a !== bot).forEach((a, i) => place(a, -50 + i * 2, -50));
+  place(bot, 16, 8);
+  place(enemy, 36, 8);
+  bot.yaw = -Math.PI / 2;
+  Object.assign(bot, { health: 35, shield: 0, lastHurtAt: -100, items: { cell: 0, pack: 0, dressing: 0 } });
+  const still = (a: Actor) => a !== bot;
+  m.play(seconds(2), still, () => m.bots.debug(bot.id)!.goal === 'survive');
+  assert.equal(m.bots.debug(bot.id)!.goal, 'survive');
+  // Round behind the block, where no line reaches them.
+  place(enemy, 25, 36);
+  m.play(seconds(0.7), still);
+  assert.equal(m.bots.debug(bot.id)!.goal, 'survive');
+});
+

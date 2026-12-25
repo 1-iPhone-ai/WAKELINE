@@ -81,7 +81,8 @@ function floor(p: Plot): void {
   }
   p.pipe(-12, 1.5, 17, 0.25, 8, 'x', 'pipe', SLICK);
   p.pipe(12, 1.5, -20, 0.25, 8, 'x', 'pipe', SLICK);
-  for (const [x, z] of [[-16, 17], [-8, 17], [8, -20], [16, -20]] as const) p.block(x, z, 0.3, 1.75, 0.3, 'steel', 0, SLICK);
+  // The posts stop just short of the pipes' flat tops, so the two never share a plane.
+  for (const [x, z] of [[-16, 17], [-8, 17], [8, -20], [16, -20]] as const) p.block(x, z, 0.3, 1.74, 0.3, 'steel', 0, SLICK);
 }
 
 function loot(p: Plot): void {
@@ -118,7 +119,8 @@ function skyline(p: Plot): void {
     // Frame beams and the hangers down to the cradle.
     p.panel(0, 26, s * 7.5, 68, 0.7, 0.7, 'steel');
     for (const x of [-7.6, 7.6]) p.panel(x, 14.5, s * 5.6, 0.14, 23, 0.14, 'dark');
-    p.panel(0, 25.9, s * 5.6, 17, 0.25, 0.25, 'dark');
+    // A centimetre above the underside of the cross beams it runs through.
+    p.panel(0, 25.91, s * 5.6, 17, 0.25, 0.25, 'dark');
     p.sail(s * 40, 0, -s * 30, 13, s < 0 ? 0.6 : 2.5);
   }
   for (const x of [-20, 0, 20]) p.panel(x, 26, 0, 0.45, 0.45, 15, 'steel');

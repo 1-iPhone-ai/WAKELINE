@@ -17,7 +17,8 @@ export function market(p: Plot): void {
 }
 
 function hall(p: Plot): void {
-  p.house(-16, -12, 16, 12, 4.3, {
+  // The walls stop under the roof slabs: two faces in one plane flicker.
+  p.house(-16, -12, 16, 12, 4, {
     n: [door(-9), arch(0), door(9)],
     s: [door(-9), arch(0), door(9)],
     w: [door(-5), door(6)],

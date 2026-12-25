@@ -22,7 +22,7 @@ import { newZone } from '../src/sim/zone';
 import { Flag } from '../src/world/brush';
 import { MapBuilder } from '../src/world/map';
 import type { MapDef } from '../src/world/map';
-import { aimAt } from './helpers';
+import { aimAt, cpuMs } from './helpers';
 
 type Director = ReturnType<typeof createBotDirector>;
 
@@ -195,22 +195,25 @@ test('hard bots react faster than easy ones, with identical weapons and health',
   assert.ok(easy - hard > 0.25);
 });
 
-/** Average milliseconds spent in think() per tick. */
+/** Average milliseconds of processor time spent in think() per tick, and the p99 by the clock. */
 function thinkCost(sim: Sim, seed: number, secondsRun: number): { mean: number; p99: number; bots: number } {
   const director = createBotDirector({ difficulty: 'normal', seed });
   const cmds = new Map<number, Command>();
   const samples: number[] = [];
+  let cpu = 0;
   director.think(sim, cmds);
   sim.step(cmds);
   for (let i = 0; i < Math.round(secondsRun / DT); i++) {
     cmds.clear();
     const t0 = performance.now();
+    const c0 = cpuMs();
     director.think(sim, cmds);
+    cpu += cpuMs() - c0;
     samples.push(performance.now() - t0);
     sim.step(cmds);
   }
   samples.sort((a, b) => a - b);
-  const mean = samples.reduce((n, x) => n + x, 0) / samples.length;
+  const mean = cpu / samples.length;
   return { mean, p99: samples[Math.floor(samples.length * 0.99)]!, bots: sim.actors.length };
 }
 
@@ -224,7 +227,7 @@ test('think() stays cheap for 6 and 60 bots', () => {
   }
   const big = thinkCost(new Sim(testMap(), testRules(specs), 22), 22, 10);
   for (const r of [small, big]) {
-    console.log(`  ${r.bots} bots: ${r.mean.toFixed(3)} ms/tick (p99 ${r.p99.toFixed(2)}), ${((r.mean / r.bots) * 1000).toFixed(0)} us per bot`);
+    console.log(`  ${r.bots} bots: ${r.mean.toFixed(3)} ms of processor time/tick (p99 ${r.p99.toFixed(2)} ms by the clock), ${((r.mean / r.bots) * 1000).toFixed(0)} us per bot`);
   }
   assert.ok(small.mean < 3);
   assert.ok(big.mean < 16);
